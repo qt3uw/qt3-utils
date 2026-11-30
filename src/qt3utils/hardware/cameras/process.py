@@ -40,6 +40,17 @@ class CameraProcessError(RuntimeError):
     pass
 
 
+def no_busy_cursor():
+    """Windows shows the 'working in background' cursor for a few seconds
+    after starting a program that never opens a window. STARTF_FORCEOFFFEEDBACK
+    turns that off for the helper (and nit.py's hidden console)."""
+    if sys.platform != "win32":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= 0x00000080  # STARTF_FORCEOFFFEEDBACK
+    return si
+
+
 class ProcessCamera(Camera):
     """A Camera whose driver runs in a helper process (see module docstring)."""
 
@@ -68,7 +79,8 @@ class ProcessCamera(Camera):
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = subprocess.Popen([sys.executable, "-m", "qt3utils.hardware.cameras.process"],
                                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.PIPE, creationflags=flags)
+                                      stderr=subprocess.PIPE, creationflags=flags,
+                                      startupinfo=no_busy_cursor())
         # Accept with a deadline: if the helper dies before connecting, say why.
         result = {}
 

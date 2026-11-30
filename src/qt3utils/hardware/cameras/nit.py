@@ -99,7 +99,8 @@ def _hidden_console():
     try:
         helper = subprocess.Popen(["cmd.exe", "/q", "/k"], stdin=subprocess.PIPE,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
+                                  creationflags=subprocess.CREATE_NO_WINDOW,
+                                  startupinfo=_no_busy_cursor())
     except OSError as e:
         logger.debug("no hidden console: %r", e)
         return
@@ -112,6 +113,11 @@ def _hidden_console():
         logger.debug("could not attach to the hidden console")
     finally:
         helper.kill()  # the console stays while we are attached to it
+
+
+def _no_busy_cursor():
+    from qt3utils.hardware.cameras.process import no_busy_cursor
+    return no_busy_cursor()
 
 
 def _py_tag():
