@@ -16,6 +16,11 @@ Differences from qdlmove:
   move the stage by accident.
 - Moves run on the hub's DAQ worker; holding a key down adds the steps up
   instead of queueing hundreds of moves.
+- Joystick (TQLM, profile hardware: joystick: plus stage: joystick:): with
+  "Joystick" ticked, the stick moves X and Y and twisting moves Z, at up to
+  max_speed_um_s at full tilt with the +/- lever at "+". Ticking it turns
+  off the XY micrometers' Joystick toggle (one stick, one owner). Off at
+  each launch; refused while a scan owns the piezos.
 """
 
 import datetime
@@ -71,6 +76,8 @@ def make_positioner(spec):
 class StagePanel:
     def __init__(self, section, hub, cfg, set_status=None, setup="default"):
         self.section = section
+        self.jc = getattr(hub, "joystick", None)
+        self.js_cfg = dict(cfg.get("joystick") or {})
         self.worker = hub.worker("daq")
         self.axes = cfg.get("axes", [])
         self.precision = int(cfg.get("precision", 2))
@@ -135,6 +142,13 @@ class StagePanel:
         self.keys_note = tk.Label(keys, text="", fg=C.text)
         self.keys_note.pack(side="left", padx=6)
         self._note_bg = self.keys_note.cget("bg")
+        if self.jc is not None and len(self.axes) >= 2:
+            self.js_var = tk.BooleanVar(value=False)  # off at each launch
+            self.js_chk = ttk.Checkbutton(keys, text="Joystick", variable=self.js_var,
+                                          command=self._js_toggled)
+            self.js_chk.pack(side="right")
+            self.jc.register("piezos", self._js_tick, self._js_released)
+            self._js_said = ""
 
         self.msg_var = tk.StringVar(value=self._hardware_text())
         ttk.Label(body, textvariable=self.msg_var, foreground=GRAY, justify="left",
@@ -293,6 +307,61 @@ class StagePanel:
         self._pending[axis] += sign * dx
         self._flush(axis)
         return "break"
+
+    # -- joystick -----------------------------------------------------------------
+    def _js_toggled(self):
+        if not self.js_var.get():
+            self.jc.release("piezos")
+            self.js_chk.configure(text="Joystick")
+            return
+        why = self.jc.take("piezos")
+        if why:
+            self.js_var.set(False)
+            self.msg_var.set(why)
+            return
+        self._js_said = ""
+        labels = [ax.get("label", "?") for ax in self.axes]
+        hint = f"stick {labels[0]}/{labels[1]}" + (f", twist {labels[2]}" if len(labels) > 2 else "")
+        self.msg_var.set(f"Joystick: {hint}; +/- lever sets the speed, trigger for fine.")
+
+    def _js_released(self, reason):
+        self.js_var.set(False)
+        self.js_chk.configure(text="Joystick")
+        self.msg_var.set(f"Joystick off: {reason}.")
+
+    def _js_say(self, text):
+        if text != self._js_said:
+            self._js_said = text
+            self.msg_var.set(text)
+
+    def _js_tick(self, tilt, fine, speed):
+        self.js_chk.configure(text=f"Joystick {speed * 100:.0f}%")
+        c = self.js_cfg
+        # Directions (profile stage: joystick:): invert_x/invert_y flip the
+        # stick; z_up is the sign of a piezo Z change that raises the
+        # objective, so negative twist always lowers it.
+        vx = -tilt["x"] if c.get("invert_x", False) else tilt["x"]
+        vy = -tilt["y"] if c.get("invert_y", True) else tilt["y"]
+        vz = tilt["twist"] * (1.0 if float(c.get("z_up", 1)) > 0 else -1.0)
+        wanted = [vx, vy, vz][:len(self.axes)]
+        if not any(wanted):
+            self._js_said = ""
+            return
+        if self.blocked():
+            self._js_say(self.blocked())
+            return
+        rate = float(c.get("max_speed_um_s", 10.0)) * speed / (10.0 if fine else 1.0)
+        dt = self.jc.poll_ms / 1000.0
+        for i, v in enumerate(wanted):
+            if not v or self.positions[i] is None:
+                continue
+            lo, hi = self.axis_limits(i)
+            target = self.positions[i] + self._pending[i] + v * rate * dt
+            target = max(lo, min(hi, target))
+            self._pending[i] = target - self.positions[i]
+            if target in (lo, hi):
+                self._js_say(f"{self.axes[i].get('label', 'Axis')} at its limit ({target:g} µm).")
+            self._flush(i)
 
     # -- moves --------------------------------------------------------------
     def set_axis(self, i):

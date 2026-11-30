@@ -14,6 +14,13 @@ Unlock asks for the Z micrometer reading; "Z..." changes it while unlocked.
 Home is only allowed with the objective above the cryostat top. "Cryostat
 center" goes to the recess axis. Moves are routed so they never leave the circle.
 
+Joystick (profile hardware: joystick:, shared with the piezo Stage section
+through joystick_control.py): with "Joystick" ticked, tilting the stick makes
+small repeated moves, bigger the further it's tilted and the further the +/-
+lever is toward "+"; holding the trigger divides them by 10. Every joystick
+move goes through the same Lock and cryostat checks as the buttons. Off at
+each launch; ticking it here turns off the piezos' Joystick toggle.
+
 The stage has no encoders: it keeps its position by counting steps from the
 homed corner. The last position, whether it was homed, and the Lock state
 are saved to ~/.qt3utils/qt3microscope_microstage_<setup>.json after every
@@ -45,6 +52,7 @@ TYPING_CLASSES = {"Entry", "TEntry", "Spinbox", "TSpinbox", "Text", "TCombobox"}
 
 class MicrostagePanel(ttk.Frame):
     def __init__(self, parent, hub, cfg, setup="TQLM", scale=1.0):
+        self.jc = getattr(hub, "joystick", None)
         super().__init__(parent, padding=(10, 4), relief="solid", borderwidth=1, takefocus=1)
         self.owns_arrow_keys = True  # the piezo stage leaves arrow keys alone while this has focus
         self.worker = hub.worker("microstage")
@@ -143,6 +151,14 @@ class MicrostagePanel(ttk.Frame):
         self.keys_chk = ttk.Checkbutton(bottom, text=("Arrow keys" if self.cryo is not None else "Arrow keys (click this box first)"), variable=self.keys_var)
         self.keys_chk.pack(side="left")
         self.move_widgets.append(self.keys_chk)
+        self.js_cfg = dict(self.cfg.get("joystick") or {})  # micrometer step sizes
+        if self.jc is not None:
+            self.js_var = tk.BooleanVar(value=False)  # off at each launch
+            self.js_chk = ttk.Checkbutton(bottom, text="Joystick", variable=self.js_var,
+                                          command=self._js_toggled)
+            self.js_chk.pack(side="left", padx=(8, 0))
+            self.move_widgets.append(self.js_chk)
+            self.jc.register("micrometers", self._js_tick, self._js_released)
         if self.cryo is not None:
             self.z_btn = ttk.Button(bottom, text="Z...", width=4, command=self.ask_z)
             self.z_btn.pack(side="right")
@@ -371,7 +387,7 @@ class MicrostagePanel(ttk.Frame):
         self._refresh()
         return True
 
-    def goto(self, x, y, label="Moving..."):
+    def goto(self, x, y, label="Moving...", quiet=False):
         """Every move to a position goes through here, so cryostat mode can
         refuse or route it."""
         if not (self.cryo_on and self.cryo_radius is not None):
@@ -386,7 +402,8 @@ class MicrostagePanel(ttk.Frame):
         if path is None:
             self._warn(f"Cryostat: ({x:.0f}, {y:.0f}) µm is outside the "
                                      f"{self.cryo_radius / 1000:.2f} mm circle: move refused.")
-            print("XY micrometers: move refused, outside the cryostat circle.")
+            if not quiet:
+                print("XY micrometers: move refused, outside the cryostat circle.")
             return False
 
         def walk(st):
@@ -450,6 +467,55 @@ class MicrostagePanel(ttk.Frame):
         """Move to the cryostat recess axis (profile cryostat: center_um)."""
         if self.homed and self.cryo is not None:
             self.goto(*self.cryo.center)
+
+    # -- joystick ----------------------------------------------------------------
+    def _js_toggled(self):
+        if not self.js_var.get():
+            self.jc.release("micrometers")
+            self.js_chk.configure(text="Joystick")
+            return
+        why = self.jc.take("micrometers")
+        if why:
+            self.js_var.set(False)
+            self._warn(why)
+            return
+        self._js_refused = False
+        print("XY micrometers: joystick on.")
+
+    def _js_released(self, reason):
+        self.js_var.set(False)
+        self.js_chk.configure(text="Joystick")
+        if "unplugged" in reason:
+            self._warn("Joystick unplugged: turned off.")
+
+    def _js_tick(self, tilt, fine, speed):
+        self.js_chk.configure(text=f"Joystick {speed * 100:.0f}%")
+        c = self.js_cfg
+        # Stick left reads -x and is ◀ (+X); forward reads -y and is ▲ (+Y).
+        vx = -tilt["x"] if c.get("invert_x", True) else tilt["x"]
+        vy = -tilt["y"] if c.get("invert_y", True) else tilt["y"]
+        if vx == 0 and vy == 0:
+            self._js_refused = False
+            return
+        if self.locked:
+            if not self._js_refused:
+                self._warn("Microstage locked: unlock to move with the joystick.")
+                self._js_refused = True
+            return
+        if self.busy or self.stage is None or self.position[0] is None:
+            return
+        step = float(c.get("max_step_um", 200.0)) * speed / (10.0 if fine else 1.0)
+        lo = float(c.get("min_step_um", 1.0))
+        vec = tuple(0.0 if v == 0 else (1 if v > 0 else -1) * max(lo, abs(v) * step) for v in (vx, vy))
+        x, y = self.position
+        if self.cryo_on and self.cryo_radius is not None:
+            # Near the circle's edge, shorten the step so the stage creeps up to it.
+            for f in (1.0, 0.5, 0.25, 0.1, 0.05):
+                if self.cryo.path((x, y), (x + vec[0] * f, y + vec[1] * f), self.cryo_radius):
+                    vec = (vec[0] * f, vec[1] * f)
+                    break
+        if not self.goto(x + vec[0], y + vec[1], quiet=True):
+            self._js_refused = True
 
     # -- arrow keys ------------------------------------------------------------------
     def _bind_keys(self):

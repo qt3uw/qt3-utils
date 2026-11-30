@@ -69,6 +69,10 @@ QT3MICROSCOPE:
       title: Piezos
       precision: 2
       step: 0.1
+      # Joystick: µm/s at full tilt and full speed; stick forward is +Y.
+      # z_up: sign of a piezo Z change that raises the objective (twisting
+      # negative lowers it). Lower piezo Z lowers the objective (Kendall, 2026-11-30).
+      joystick: {max_speed_um_s: 10, invert_x: false, invert_y: true, z_up: 1}
       axes:
         - label: X
           import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
@@ -88,6 +92,22 @@ QT3MICROSCOPE:
           configure: {device_name: Dev1, write_channel: ao2, read_channel: , move_settle_time: 0.0,
                       scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
                       min_position: -40.0, max_position: 40.0, invert_axis: false}
+    # USB joystick (Logitech Extreme 3D Pro, VID 046D PID C215; Windows lists
+    # it as "Microsoft PC-joystick driver"), shared by the XY micrometers and
+    # the piezos: a "Joystick" toggle in each, one owner at a time. Axes as
+    # python -m qt3utils.hardware.joystick shows them (Kendall, 2026-11-30):
+    # stick x, y (forward reads negative), twist r, +/- lever z (reads
+    # negative toward "+"). Trigger (button 1) = fine (1/10).
+    joystick:
+      x_axis: x
+      y_axis: y
+      twist_axis: r
+      speed_axis: z
+      invert_speed: true
+      deadzone: 0.15
+      fine_button: 1
+      slowest: 0.05
+      poll_ms: 50
     # Image scan and XYZ Optimization tabs (formerly qdlscan / qt3scan).
     scan:
       inter_scan_settle_time: 0.01
@@ -144,6 +164,10 @@ QT3MICROSCOPE:
       # ([height above tip, diameter] in mm, from Olympus' drawing): front
       # lens Ø17.7, 0.05 mm below the Ø25 face, which bevels out to Ø29.5
       # over 1.8 mm. See qt3microscope/cryostat.py.
+      # Joystick in the XY box (hardware: joystick: below): up to max_step_um
+      # per move at full tilt with the +/- lever at "+"; stick left is ◀ (+X),
+      # forward is ▲ (+Y).
+      joystick: {invert_x: true, invert_y: true, max_step_um: 200, min_step_um: 1}
       cryostat:
         center_um: [3679.7, 9730.5]
         z_top: 3.2

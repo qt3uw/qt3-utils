@@ -135,6 +135,10 @@ class MicroscopeWindow:
                 pass  # .ico only works on Windows; other systems keep the default icon
 
         self.hub = Hub(window)  # before the body: the XY micrometer box uses it
+        js_cfg = (self.profile.get("hardware") or {}).get("joystick")
+        if js_cfg:  # one USB joystick shared by the XY box and the piezos
+            from qt3utils.applications.qt3microscope.joystick_control import JoystickControl
+            self.hub.joystick = JoystickControl(window, js_cfg)
         self._build_menu()
         self._build_status_strip()
         self._build_body()
