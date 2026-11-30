@@ -46,6 +46,9 @@ QT3MICROSCOPE:
     # see hardware/cameras/nit.py. driver: fake shows a test image.
     camera:
       driver: nit
+      # NITLibrary holds Python's lock while the camera opens (3-4 s), which
+      # froze the whole window; in its own process the window stays live.
+      own_process: true
       label: "NIT SWIR camera"
       display_fps: 30
       sdk_dir: 'C:\NITLibrary-Python-3.8.3\bin\PYTHON310'

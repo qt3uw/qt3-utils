@@ -78,8 +78,14 @@ class Camera:
 
 
 def make_camera(cfg):
-    """Build a camera from a profile entry: {driver: thorlabs_tsi | nit | fake, ...}."""
+    """Build a camera from a profile entry: {driver: thorlabs_tsi | nit | fake, ...}.
+    own_process: true runs the driver in a helper process (process.py)."""
     cfg = dict(cfg or {})
+    if cfg.pop("own_process", False):
+        # The driver runs in a helper process, so an SDK that holds Python's
+        # lock (NIT's, while it opens) can't freeze the window. See process.py.
+        from qt3utils.hardware.cameras.process import ProcessCamera
+        return ProcessCamera(cfg)
     driver = cfg.pop("driver", "fake")
     modules = {"thorlabs_tsi": ("thorlabs_tsi", "ThorlabsTSICamera"),
                "nit": ("nit", "NITCamera"),

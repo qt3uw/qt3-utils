@@ -131,6 +131,7 @@ class FlippersPanel:
             # tk buttons, so the preset the mirrors are in now can be colored.
             b = tk.Button(pf, text=pr.label, command=lambda pr=pr: self._do(pr.label, "apply_partial", pr.targets_dict()))
             b.preset_targets = pr.targets_dict()
+            b.preset_label = pr.label
             b.normal_look = {"bg": b.cget("bg"), "fg": b.cget("fg"), "font": b.cget("font"),
                              "activebackground": b.cget("activebackground")}
             b.grid(row=j // 2, column=j % 2, sticky="ew", padx=1, pady=1)
@@ -162,9 +163,12 @@ class FlippersPanel:
                 lbl.configure(text="—", bg=self._idle_bg, fg=C.text)
             else:
                 lbl.configure(text="UP" if lv else "DOWN", bg=GREEN if lv else GRAY, fg="white")
-        self._show_active_preset(levels)
+        active = self._show_active_preset(levels)
         if self._connected():
-            summary = self._last_action or "connected"
+            # The chip and the section header name the preset the mirrors are
+            # in now (the highlighted button), whatever put them there: a
+            # preset button, an automatic switch or toggles. "custom" if none.
+            summary = active[0] if active else "custom"
             self.section.set_summary(summary)
             self.set_status(summary, GREEN)
         else:
@@ -172,17 +176,21 @@ class FlippersPanel:
             self.set_status("off", GRAY)
 
     def _show_active_preset(self, levels):
-        """Color the preset buttons whose mirrors all match the levels now."""
+        """Color the preset buttons whose mirrors all match the levels now.
+        Returns their labels, in button order."""
+        matched = []
         for b in self.preset_btns:
             targets = getattr(b, "preset_targets", None) or {}
             active = (self._connected() and bool(targets)
                       and all(i < len(levels) and levels[i] is not None and bool(levels[i]) == bool(v)
                               for i, v in targets.items()))
             if active:
+                matched.append(b.preset_label)
                 b.configure(bg=C.accent, fg="#000000" if C.dark else "white", activebackground=C.accent,
                             font=("TkDefaultFont", 9, "bold"))
             else:
                 b.configure(**b.normal_look)
+        return matched
 
     # -- actions -----------------------------------------------------------
     def connect(self):
