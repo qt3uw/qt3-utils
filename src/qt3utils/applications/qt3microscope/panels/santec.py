@@ -192,10 +192,10 @@ class SantecPanel:
         self.pw_btn.grid(row=1, column=2)
         ToolTip(self.wl_btn, "Picks the laser whose range covers this wavelength best, routes the "
                 "switch to it and turns its output on (the previous laser's output goes off).")
-        ToolTip(self.pw_btn, f"Power of the routed laser, {POWER_MIN_DBM:g} to +{POWER_MAX_DBM:g} dBm. "
-                "Turns its output on.")
+        ToolTip(self.pw_btn, f"Power for every connected laser, {POWER_MIN_DBM:g} to +{POWER_MAX_DBM:g} dBm, "
+                "so switching lasers keeps it. Turns the routed laser's output on.")
         if self.saved.get("wavelength"):
-            self.wl_entry.insert(0, str(self.saved["wavelength"]))
+            self.wl_entry.insert(0, str(self.saved.get("wavelength_text") or self.saved["wavelength"]))
         if self.saved.get("power") is not None:
             self.pw_entry.insert(0, str(self.saved["power"]))
         for entry, btn in ((self.wl_entry, self.wl_btn), (self.pw_entry, self.pw_btn)):
@@ -268,6 +268,13 @@ class SantecPanel:
         else:
             self.out_btn.config(text="Laser OFF", bg=GRAY, activebackground=GRAY)
 
+    def _wl_decimals(self):
+        """Decimals in the last wavelength set (e.g. 1550.25 -> 2), else 0."""
+        text = str(self.saved.get("wavelength_text", ""))
+        if "." in text:
+            return min(4, len(text.split(".", 1)[1].strip()))
+        return 0
+
     def _show_summary(self):
         r = self.reading
         if not self.connected():
@@ -286,14 +293,16 @@ class SantecPanel:
             return
         wl = r.get("wavelength_nm")
         wl_text = f"{wl:.3f} nm" if wl is not None else "? nm"
+        # Chip and header: whole nm, or as many decimals as the last wavelength typed.
+        short = f"{wl:.{self._wl_decimals()}f} nm" if wl is not None else "? nm"
         pw = r.get("power")
         pw_text = f"{pw:+.2f} {r.get('power_unit', 'dBm')}" if pw is not None else ""
         state = "ON" if r.get("on") else "OFF"
         self.wl_read.config(text=wl_text)
         self.pw_read.config(text=f"{r['laser']}   {pw_text}")
         self._show_output(bool(r.get("on")))
-        self.section.set_summary(f"{r['laser']} {wl_text} {state}")
-        self.set_status(f"{wl_text} {state}", GREEN if r.get("on") else C.amber)
+        self.section.set_summary(f"{r['laser']} {short} {state}")
+        self.set_status(f"{short} {state}", GREEN if r.get("on") else C.amber)
 
     # -- jobs --------------------------------------------------------------
     def _submit(self, name, fn, on_ok=None, busy_text="", quiet=False):
@@ -437,7 +446,9 @@ class SantecPanel:
         if not any(l["min"] <= nm <= l["max"] for l in ctrl.lasers):
             self._say(f"{nm:g} nm is outside every connected laser's range.", problem=True)
             return
-        _save_state({"wavelength": nm})
+        text = self.wl_entry.get().strip()
+        self.saved["wavelength_text"] = text
+        _save_state({"wavelength": nm, "wavelength_text": text})
 
         def job():
             ctrl.set_wavelength(nm)
@@ -461,10 +472,32 @@ class SantecPanel:
         _save_state({"power": dbm})
 
         def job():
+            # Every connected laser gets the power, so a wavelength that switches
+            # lasers keeps it. Only the routed laser's output is turned on.
+            failed = []
+            for laser in ctrl.lasers:
+                if laser is not ctrl.active_laser:
+                    try:
+                        laser["obj"].write(f":POW {dbm}")
+                    except Exception as e:
+                        logger.warning("Santec %s :POW failed: %r", laser["name"], e)
+                        failed.append(laser["name"])
             ctrl.set_power(dbm)
-            return self._read()
+            reading = self._read()
+            reading["power_failed"] = failed
+            return reading
 
-        self._submit("set power", job, self._after_change(f"Power set to {dbm:+g} dBm."),
+        def ok(reading):
+            self.reading = reading
+            failed = reading.get("power_failed") or []
+            n = len(ctrl.lasers)
+            if failed:
+                self._say(f"Power set to {dbm:+g} dBm, but {', '.join(failed)} did not take it.", problem=True)
+            else:
+                self._say(f"Power set to {dbm:+g} dBm on all {n} lasers." if n > 1
+                          else f"Power set to {dbm:+g} dBm.")
+
+        self._submit("set power", job, ok,
                      busy_text=f"Setting {dbm:+g} dBm...")
 
     def set_output(self, on):
