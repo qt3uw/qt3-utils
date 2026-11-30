@@ -18,8 +18,9 @@ Joystick (profile hardware: joystick:, shared with the piezo Stage section
 through joystick_control.py): with "Joystick" ticked, tilting the stick makes
 small repeated moves, bigger the further it's tilted and the further the +/-
 lever is toward "+"; holding the trigger divides them by 10. Every joystick
-move goes through the same Lock and cryostat checks as the buttons. Off at
-each launch; ticking it here turns off the piezos' Joystick toggle.
+move goes through the same Lock and cryostat checks as the buttons, so the
+Lock is what keeps it from moving by accident. On by default at launch
+(joystick_control.py); ticking it here turns off the piezos' toggle.
 
 The stage has no encoders: it keeps its position by counting steps from the
 homed corner. The last position, whether it was homed, and the Lock state
@@ -154,12 +155,12 @@ class MicrostagePanel(ttk.Frame):
         self.move_widgets.append(self.keys_chk)
         self.js_cfg = dict(self.cfg.get("joystick") or {})  # micrometer step sizes
         if self.jc is not None:
-            self.js_var = tk.BooleanVar(value=False)  # off at each launch
+            self.js_var = tk.BooleanVar(value=False)  # set at launch by joystick_control
             self.js_chk = ttk.Checkbutton(bottom, text="Joystick", variable=self.js_var,
                                           command=self._js_toggled)
             self.js_chk.pack(side="left", padx=(8, 0))
             self.move_widgets.append(self.js_chk)
-            self.jc.register("micrometers", self._js_tick, self._js_released)
+            self.jc.register("micrometers", self._js_tick, self._js_released, self._js_activate)
         if self.cryo is not None:
             self.z_btn = ttk.Button(bottom, text="Z...", width=4, command=self.ask_z)
             self.z_btn.pack(side="right")
@@ -473,7 +474,12 @@ class MicrostagePanel(ttk.Frame):
             self.goto(*self.cryo.center)
 
     # -- joystick ----------------------------------------------------------------
-    def _js_toggled(self):
+    def _js_activate(self):
+        """At launch: the stick was last given here (or this is the default)."""
+        self.js_var.set(True)
+        self._js_toggled(quiet=True)
+
+    def _js_toggled(self, quiet=False):
         if not self.js_var.get():
             self.jc.release("micrometers")
             self._js_speed_show(None)
@@ -481,7 +487,10 @@ class MicrostagePanel(ttk.Frame):
         why = self.jc.take("micrometers")
         if why:
             self.js_var.set(False)
-            self._warn(why)
+            if quiet:
+                logger.info("XY micrometers: joystick not started: %s", why)
+            else:
+                self._warn(why)
             return
         self._js_refused = False
         print("XY micrometers: joystick on.")

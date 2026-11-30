@@ -138,7 +138,7 @@ class MicroscopeWindow:
         js_cfg = (self.profile.get("hardware") or {}).get("joystick")
         if js_cfg:  # one USB joystick shared by the XY box and the piezos
             from qt3utils.applications.qt3microscope.joystick_control import JoystickControl
-            self.hub.joystick = JoystickControl(window, js_cfg)
+            self.hub.joystick = JoystickControl(window, js_cfg, setup=self.setup)
         self._build_menu()
         self._build_status_strip()
         self._build_body()
@@ -617,6 +617,8 @@ class MicroscopeWindow:
         self._attach_scan_tabs(hw)
         self._attach_camera_tab(hw)
         self._attach_auto_mirrors()
+        if getattr(self.hub, "joystick", None) is not None:
+            self.hub.joystick.launch()  # micrometers by default, or the last owner within 2 h
 
     # ----- automatic flip mirrors (File > Preferences) ----------------------
     COUNTER_TABS = ("Image scan", "XYZ Optimization", "Line scan")

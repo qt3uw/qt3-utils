@@ -19,8 +19,9 @@ Differences from qdlmove:
 - Joystick (TQLM, profile hardware: joystick: plus stage: joystick:): with
   "Joystick" ticked, the stick moves X and Y and twisting moves Z, at up to
   max_speed_um_s at full tilt with the +/- lever at "+". Ticking it turns
-  off the XY micrometers' Joystick toggle (one stick, one owner). Off at
-  each launch; refused while a scan owns the piezos.
+  off the XY micrometers' Joystick toggle (one stick, one owner). It stays
+  with the piezos across restarts within 2 hours (joystick_control.py);
+  refused while a scan owns the piezos.
 """
 
 import datetime
@@ -143,11 +144,11 @@ class StagePanel:
         self.keys_note.pack(side="left", padx=6)
         self._note_bg = self.keys_note.cget("bg")
         if self.jc is not None and len(self.axes) >= 2:
-            self.js_var = tk.BooleanVar(value=False)  # off at each launch
+            self.js_var = tk.BooleanVar(value=False)  # set at launch by joystick_control
             self.js_chk = ttk.Checkbutton(keys, text="Joystick", variable=self.js_var,
                                           command=self._js_toggled)
             self.js_chk.pack(side="right")
-            self.jc.register("piezos", self._js_tick, self._js_released)
+            self.jc.register("piezos", self._js_tick, self._js_released, self._js_activate)
             # Joystick speed, on its own line under this row, only while it's on.
             self.js_speed = ttk.Label(body, foreground=GRAY)
             self._js_speed_txt = None
@@ -313,7 +314,12 @@ class StagePanel:
         return "break"
 
     # -- joystick -----------------------------------------------------------------
-    def _js_toggled(self):
+    def _js_activate(self):
+        """At launch: the stick was last given here (or this is the default)."""
+        self.js_var.set(True)
+        self._js_toggled(quiet=True)
+
+    def _js_toggled(self, quiet=False):
         if not self.js_var.get():
             self.jc.release("piezos")
             self._js_speed_show(None)
@@ -321,7 +327,10 @@ class StagePanel:
         why = self.jc.take("piezos")
         if why:
             self.js_var.set(False)
-            self.msg_var.set(why)
+            if quiet:
+                logger.info("piezos: joystick not started: %s", why)
+            else:
+                self.msg_var.set(why)
             return
         self._js_said = ""
         labels = [ax.get("label", "?") for ax in self.axes]
