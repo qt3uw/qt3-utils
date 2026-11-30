@@ -27,7 +27,7 @@ QT3MICROSCOPE:
 
   # Drawer sections, top to bottom. open: starts unfolded.
   drawer:
-    - {key: santec, label: "Santec", open: true, note: "qt3santec moves here in a later TQLM step. Use the qt3santec app for now."}
+    - {key: santec, label: "Santec", open: true}
     - {key: flippers, label: "Flip mirrors", open: true}
     - {key: power, label: "Power at objective", open: true, note: "qt3power moves here in a later TQLM step. Use the qt3power app for now."}
     - {key: superk, label: "SuperK", open: false, hidden: true, note: "qt3chromatune moves here in a later TQLM step."}
@@ -37,6 +37,18 @@ QT3MICROSCOPE:
   # Hardware settings. A drawer section gets a working panel when its
   # hardware is listed here.
   hardware:
+    # Santec drawer (formerly qt3santec's Initialization and Manual Control):
+    # the OSU-110 optical switch and the TSL lasers behind it (Kendall,
+    # 2026-11-18). Each unit answers one program at a time, so close the
+    # qt3santec app first. auto_connect: reconnect at launch if it was
+    # connected when the window last closed.
+    santec:
+      auto_connect: true
+      switch: {ip: "192.168.0.94", port: 5020}
+      lasers:
+        - {name: TSL-1, ip: "192.168.0.96", switch_port: 1, socket_port: 5000}
+        - {name: TSL-2, ip: "192.168.0.99", switch_port: 2, socket_port: 5000}
+        - {name: TSL-3, ip: "192.168.0.98", switch_port: 3, socket_port: 5000}
     # Snapshots go to the first reachable snapshot_dirs entry (default: the
     # M drive, M:\qt3microscope_camera or \\host-m.coral.uw.edu\mhome\...),
     # else Documents\qt3microscope_camera. Add e.g. snapshot_dirs: ['M:\my_folder'].

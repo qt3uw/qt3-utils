@@ -596,6 +596,14 @@ class MicroscopeWindow:
                                               set_status=self._chip_setter("laser"))
             except Exception as e:
                 self._panel_failed("laser", e)
+        if "santec" in self.sections and "santec" in hw:
+            try:
+                from qt3utils.applications.qt3microscope.panels.santec import SantecPanel
+                self._clear_note("santec")
+                self.santec_panel = SantecPanel(self.sections["santec"], self.hub, hw["santec"],
+                                                set_status=self._chip_setter("santec"))
+            except Exception as e:
+                self._panel_failed("santec", e)
         if "power" in self.sections and "power" in hw:
             try:
                 from qt3utils.applications.qt3microscope.panels.power import PowerPanel
