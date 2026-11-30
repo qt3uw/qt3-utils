@@ -158,7 +158,13 @@ class MicrostagePanel(ttk.Frame):
         else:
             self.limits_text = ""
 
+    def _warn(self, text):
+        """A refused move or other problem: shown in bold red so it isn't missed.
+        The next normal update (_refresh) puts the note back to gray."""
+        self.note.configure(text=text, foreground=RED, font=("TkDefaultFont", 9, "bold"))
+
     def _refresh(self):
+        self.note.configure(foreground=C.muted, font="TkDefaultFont")
         if self.locked:
             self.lock_btn.config(text="Locked", bg=AMBER, activebackground=AMBER,
                                 fg="#000000", activeforeground="#000000")  # dark text on amber in both themes
@@ -175,6 +181,7 @@ class MicrostagePanel(ttk.Frame):
                 self.cryo_center_btn.configure(state="disabled")
         if state == "normal" and self.cryo_on and self.cryo_radius is not None:
             self.home_btn.configure(state="disabled")  # objective is in the recess
+            self.center_btn.configure(state="disabled")  # the travel's middle: use Cryostat center
         if self.cryo is not None:
             self.z_btn.configure(state="normal" if (self.cryo_on and not self.locked) else "disabled")
         for axis, val in zip(("x", "y"), self.position):
@@ -202,7 +209,7 @@ class MicrostagePanel(ttk.Frame):
             return f"Cryostat: Z {z}, objective above the top: no circle. Lower it only while locked."
         cx, cy = self.cryo.center
         return (f"Cryostat: Z {z}, moves kept within {self.cryo_radius / 1000:.2f} mm of "
-                f"({cx:.0f}, {cy:.0f}) µm. Home is off. Press Z... after changing Z.")
+                f"({cx:.0f}, {cy:.0f}) µm. Home and Center are off. Press Z... after changing Z.")
 
     def summary_text(self):
         x, y = self.position
@@ -262,7 +269,7 @@ class MicrostagePanel(ttk.Frame):
                 # MCL_InitHandle found no free Micro-Drive: another program has it.
                 text = ("Could not connect: the stage is in use or unplugged. Close qt3move "
                         "(and any other QT3 Microscope), then press Connect.")
-            self.note.configure(text=text)
+            self._warn(text)
             self.connect_btn.pack(side="right", padx=4, before=self.state_lbl)
             logger.warning("XY micrometers: could not connect: %r", result)
             return
@@ -278,7 +285,7 @@ class MicrostagePanel(ttk.Frame):
         """Every move goes through here, so the Lock holds whatever asks for it."""
         if self.locked:
             print("Microstage locked: move refused.")
-            self.note.configure(text="Microstage locked: unlock to move.")
+            self._warn("Microstage locked: unlock to move.")
             return False
         if self.stage is None or self.busy:
             return False
@@ -302,11 +309,11 @@ class MicrostagePanel(ttk.Frame):
             if homing:
                 self.homed = True
         else:
-            self.note.configure(text=f"Move failed: {result}")
+            self._warn(f"Move failed: {result}")
         self._save()
         self._refresh()
         if not ok:
-            self.note.configure(text=f"Move failed: {result}")
+            self._warn(f"Move failed: {result}")
 
     # -- actions -------------------------------------------------------------------
     def toggle_lock(self):
@@ -343,7 +350,7 @@ class MicrostagePanel(ttk.Frame):
             self.locked = True
             self._save()
             self._refresh()
-            self.note.configure(text=f"Cryostat: at Z {reading:.2f} the objective is too deep to move "
+            self._warn(f"Cryostat: at Z {reading:.2f} the objective is too deep to move "
                                      "safely in X/Y. Raise it, then Unlock again.")
             return False
         if radius is not None and self.position[0] is not None \
@@ -352,7 +359,7 @@ class MicrostagePanel(ttk.Frame):
             self.locked = True
             self._save()
             self._refresh()
-            self.note.configure(text=f"Cryostat: the stage is outside the {radius / 1000:.2f} mm circle "
+            self._warn(f"Cryostat: the stage is outside the {radius / 1000:.2f} mm circle "
                                      "for this Z. Check the objective and the position (Home with "
                                      "the objective raised), then Unlock again.")
             return False
@@ -370,14 +377,14 @@ class MicrostagePanel(ttk.Frame):
         if not (self.cryo_on and self.cryo_radius is not None):
             return self.move(label, lambda st: st.move_to(x, y))
         if not self.homed:
-            self.note.configure(text="Cryostat: the position isn't known (not homed), so no moves.")
+            self._warn("Cryostat: the position isn't known (not homed), so no moves.")
             return False
         lim = self.limits
         x = max(float(lim.get("x_min", -1e9)), min(float(lim.get("x_max", 1e9)), x))
         y = max(float(lim.get("y_min", -1e9)), min(float(lim.get("y_max", 1e9)), y))
         path = self.cryo.path(self.position, (x, y), self.cryo_radius)
         if path is None:
-            self.note.configure(text=f"Cryostat: ({x:.0f}, {y:.0f}) µm is outside the "
+            self._warn(f"Cryostat: ({x:.0f}, {y:.0f}) µm is outside the "
                                      f"{self.cryo_radius / 1000:.2f} mm circle: move refused.")
             print("XY micrometers: move refused, outside the cryostat circle.")
             return False
@@ -391,7 +398,7 @@ class MicrostagePanel(ttk.Frame):
         try:
             return abs(float(self.step_e.get()))
         except ValueError:
-            self.note.configure(text="Step must be a number.")
+            self._warn("Step must be a number.")
             return None
 
     def step(self, axis, sign):
@@ -410,12 +417,12 @@ class MicrostagePanel(ttk.Frame):
 
     def set_axis(self, axis):
         if not self.homed:
-            self.note.configure(text="Press Home first: Set needs a homed stage.")
+            self._warn("Press Home first: Set needs a homed stage.")
             return
         try:
             target = float(self.entries[axis].get())
         except ValueError:
-            self.note.configure(text="Type a position in µm.")
+            self._warn("Type a position in µm.")
             return
         x, y = self.position
         if axis == "x":
@@ -426,7 +433,7 @@ class MicrostagePanel(ttk.Frame):
 
     def home(self):
         if self.cryo_on and self.cryo_radius is not None:
-            self.note.configure(text="Cryostat: Home drives to the far corner. Raise the objective "
+            self._warn("Cryostat: Home drives to the far corner. Raise the objective "
                                      "above the cryostat top and enter that Z first.")
             return
         self.move("Homing...", lambda st: st.find_home())
