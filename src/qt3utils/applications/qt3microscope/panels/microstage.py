@@ -7,6 +7,13 @@ Home and Center are grayed out, and every move is refused where the stage is
 driven (move()), not only in the buttons, with "Microstage locked" in the
 log. The readout keeps updating.
 
+Cryostat mode (TQLM, profile microstage: cryostat:): the objective dips into
+the cryostat lid's recess, so moves are kept inside a circle around the
+recess's axis whose radius depends on the tip depth (cryostat.py). Each
+Unlock asks for the Z micrometer reading; "Z..." changes it while unlocked.
+Home is only allowed with the objective above the cryostat top. "Cryostat
+center" goes to the recess axis. Moves are routed so they never leave the circle.
+
 The stage has no encoders: it keeps its position by counting steps from the
 homed corner. The last position, whether it was homed, and the Lock state
 are saved to ~/.qt3utils/qt3microscope_microstage_<setup>.json after every
@@ -53,6 +60,16 @@ class MicrostagePanel(ttk.Frame):
         saved = self._load()
         self.locked = bool(saved.get("locked", True))  # first launch: locked
         self._saved = saved
+        # Cryostat mode: only offered when the profile describes the cryostat.
+        self.cryo = None
+        if self.cfg.get("cryostat"):
+            from qt3utils.applications.qt3microscope.cryostat import Cryostat
+            self.cryo = Cryostat(self.cfg["cryostat"])
+        self.cryo_on = bool(saved.get("cryostat", False)) and self.cryo is not None
+        self.z_reading = saved.get("z_reading")
+        self.cryo_radius = None   # µm around the recess axis; None: no circle
+        if self.cryo_on:
+            self.locked = True    # the Z reading is asked again at Unlock
 
         self.scale = scale
         self._build()
@@ -103,18 +120,35 @@ class MicrostagePanel(ttk.Frame):
             b = ttk.Button(steps, text=text, width=3, command=lambda a=axis, s=sign: self.step(a, s))
             b.pack(side="left", padx=1)
             self.move_widgets.append(b)
-        self.home_btn = ttk.Button(steps, text="Home", width=6, command=self.home)
-        self.home_btn.pack(side="left", padx=(8, 1))
-        self.center_btn = ttk.Button(steps, text="Center", width=7, command=self.center)
+        # With a cryostat there are three of these, so they get their own row.
+        goto_row = steps
+        if self.cryo is not None:
+            goto_row = ttk.Frame(self)
+            goto_row.pack(fill="x", pady=(4, 0))
+        self.home_btn = ttk.Button(goto_row, text="Home", width=6, command=self.home)
+        self.home_btn.pack(side="left", padx=(8 if goto_row is steps else 0, 1))
+        self.center_btn = ttk.Button(goto_row, text="Center", width=7, command=self.center)
         self.center_btn.pack(side="left", padx=1)
         self.move_widgets += [self.home_btn, self.center_btn]
+        self.cryo_center_btn = None
+        if self.cryo is not None:
+            # Goes to the cryostat recess axis (works in or out of cryostat mode).
+            self.cryo_center_btn = ttk.Button(goto_row, text="Cryostat center", command=self.cryo_center)
+            self.cryo_center_btn.pack(side="left", padx=1)
+            self.move_widgets.append(self.cryo_center_btn)
 
         bottom = ttk.Frame(self)
         bottom.pack(fill="x", pady=(4, 0))
         self.keys_var = tk.BooleanVar(value=False)
-        self.keys_chk = ttk.Checkbutton(bottom, text="Arrow keys (click this box first)", variable=self.keys_var)
+        self.keys_chk = ttk.Checkbutton(bottom, text=("Arrow keys" if self.cryo is not None else "Arrow keys (click this box first)"), variable=self.keys_var)
         self.keys_chk.pack(side="left")
         self.move_widgets.append(self.keys_chk)
+        if self.cryo is not None:
+            self.z_btn = ttk.Button(bottom, text="Z...", width=4, command=self.ask_z)
+            self.z_btn.pack(side="right")
+            self.cryo_var = tk.BooleanVar(value=self.cryo_on)
+            ttk.Checkbutton(bottom, text="Cryostat", variable=self.cryo_var,
+                            command=self._cryo_toggled).pack(side="right", padx=(0, 4))
         self.note = ttk.Label(self, foreground=C.muted, wraplength=int(380 * scale), justify="left")
         self.note.pack(anchor="w", pady=(2, 0))
         lim = self.limits
@@ -137,6 +171,12 @@ class MicrostagePanel(ttk.Frame):
             w.configure(state=state)
         if state == "normal" and not self.homed:
             self.center_btn.configure(state="disabled")  # needs a homed stage, as in qt3move
+            if self.cryo_center_btn is not None:
+                self.cryo_center_btn.configure(state="disabled")
+        if state == "normal" and self.cryo_on and self.cryo_radius is not None:
+            self.home_btn.configure(state="disabled")  # objective is in the recess
+        if self.cryo is not None:
+            self.z_btn.configure(state="normal" if (self.cryo_on and not self.locked) else "disabled")
         for axis, val in zip(("x", "y"), self.position):
             self.readouts[axis].configure(text="—" if val is None else f"{val:.1f}")
         if self.stage is None:
@@ -152,7 +192,17 @@ class MicrostagePanel(ttk.Frame):
         elif not self.homed:
             self.note.configure(text="Not homed: press Home to find (0, 0). Set and Center need it.")
         else:
-            self.note.configure(text=self.limits_text)
+            self.note.configure(text=self._cryo_text() or self.limits_text)
+
+    def _cryo_text(self):
+        if not self.cryo_on:
+            return ""
+        z = "?" if self.z_reading is None else f"{float(self.z_reading):.2f}"
+        if self.cryo_radius is None:
+            return f"Cryostat: Z {z}, objective above the top: no circle. Lower it only while locked."
+        cx, cy = self.cryo.center
+        return (f"Cryostat: Z {z}, moves kept within {self.cryo_radius / 1000:.2f} mm of "
+                f"({cx:.0f}, {cy:.0f}) µm. Home is off. Press Z... after changing Z.")
 
     def summary_text(self):
         x, y = self.position
@@ -171,6 +221,7 @@ class MicrostagePanel(ttk.Frame):
     def _save(self):
         x, y = self.position
         data = {"locked": self.locked, "homed": self.homed, "x_um": x, "y_um": y,
+                "cryostat": self.cryo_on, "z_reading": self.z_reading,
                 "saved_at": datetime.datetime.now().isoformat(timespec="seconds")}
         try:
             os.makedirs(STATE_DIR, exist_ok=True)
@@ -259,9 +310,82 @@ class MicrostagePanel(ttk.Frame):
 
     # -- actions -------------------------------------------------------------------
     def toggle_lock(self):
+        if self.locked and self.cryo_on:
+            if not self.ask_z(unlocking=True):
+                return  # stays locked
         self.locked = not self.locked
         self._save()
         self._refresh()
+
+    # -- cryostat mode ---------------------------------------------------------------
+    def _cryo_toggled(self):
+        self.cryo_on = bool(self.cryo_var.get())
+        self.cryo_radius = None
+        if self.cryo_on:
+            self.locked = True  # unlocking asks for the Z reading
+            print("XY micrometers: cryostat mode on. Unlock asks for the Z micrometer reading.")
+        else:
+            print("XY micrometers: cryostat mode off: only the rectangular limits apply.")
+        self._save()
+        self._refresh()
+
+    def ask_z(self, unlocking=False):
+        """Ask for the Z micrometer reading and set the circle. Returns False
+        (and leaves the stage locked) if there is no safe room to move."""
+        cryo = self.cryo
+        reading = ZDialog.ask(self, cryo, self.z_reading)
+        if reading is None:
+            return False
+        radius = cryo.radius_um(reading)
+        self.z_reading = reading
+        if radius is not None and radius <= 0:
+            self.cryo_radius = None
+            self.locked = True
+            self._save()
+            self._refresh()
+            self.note.configure(text=f"Cryostat: at Z {reading:.2f} the objective is too deep to move "
+                                     "safely in X/Y. Raise it, then Unlock again.")
+            return False
+        if radius is not None and self.position[0] is not None \
+                and not cryo.inside(*self.position, radius):
+            self.cryo_radius = None
+            self.locked = True
+            self._save()
+            self._refresh()
+            self.note.configure(text=f"Cryostat: the stage is outside the {radius / 1000:.2f} mm circle "
+                                     "for this Z. Check the objective and the position (Home with "
+                                     "the objective raised), then Unlock again.")
+            return False
+        self.cryo_radius = radius
+        print(f"XY micrometers: cryostat Z {reading:.2f}: "
+              + ("no circle (objective above the top)." if radius is None
+                 else f"moves kept within {radius / 1000:.2f} mm of the recess axis."))
+        self._save()
+        self._refresh()
+        return True
+
+    def goto(self, x, y, label="Moving..."):
+        """Every move to a position goes through here, so cryostat mode can
+        refuse or route it."""
+        if not (self.cryo_on and self.cryo_radius is not None):
+            return self.move(label, lambda st: st.move_to(x, y))
+        if not self.homed:
+            self.note.configure(text="Cryostat: the position isn't known (not homed), so no moves.")
+            return False
+        lim = self.limits
+        x = max(float(lim.get("x_min", -1e9)), min(float(lim.get("x_max", 1e9)), x))
+        y = max(float(lim.get("y_min", -1e9)), min(float(lim.get("y_max", 1e9)), y))
+        path = self.cryo.path(self.position, (x, y), self.cryo_radius)
+        if path is None:
+            self.note.configure(text=f"Cryostat: ({x:.0f}, {y:.0f}) µm is outside the "
+                                     f"{self.cryo_radius / 1000:.2f} mm circle: move refused.")
+            print("XY micrometers: move refused, outside the cryostat circle.")
+            return False
+
+        def walk(st):
+            for px, py in path:
+                st.move_to(px, py)
+        return self.move(label, walk)
 
     def _step_size(self):
         try:
@@ -282,7 +406,7 @@ class MicrostagePanel(ttk.Frame):
             x += sign * d
         else:
             y += sign * d
-        self.move("Moving...", lambda st: st.move_to(x, y))
+        self.goto(x, y)
 
     def set_axis(self, axis):
         if not self.homed:
@@ -298,9 +422,13 @@ class MicrostagePanel(ttk.Frame):
             x = target
         else:
             y = target
-        self.move("Moving...", lambda st: st.move_to(x, y))
+        self.goto(x, y)
 
     def home(self):
+        if self.cryo_on and self.cryo_radius is not None:
+            self.note.configure(text="Cryostat: Home drives to the far corner. Raise the objective "
+                                     "above the cryostat top and enter that Z first.")
+            return
         self.move("Homing...", lambda st: st.find_home())
 
     def center(self):
@@ -310,6 +438,11 @@ class MicrostagePanel(ttk.Frame):
         cx = (float(lim.get("x_min", 0)) + float(lim.get("x_max", 12000))) / 2
         cy = (float(lim.get("y_min", 0)) + float(lim.get("y_max", 12000))) / 2
         self.move("Moving...", lambda st: st.move_to(cx, cy))
+
+    def cryo_center(self):
+        """Move to the cryostat recess axis (profile cryostat: center_um)."""
+        if self.homed and self.cryo is not None:
+            self.goto(*self.cryo.center)
 
     # -- arrow keys ------------------------------------------------------------------
     def _bind_keys(self):
@@ -334,3 +467,55 @@ class MicrostagePanel(ttk.Frame):
         stage = self.stage
         if stage is not None:
             self.worker.submit("microstage close", stage.close)
+
+
+class ZDialog:
+    """Small modal box: 'Z micrometer reading?' with the last value filled in."""
+
+    @staticmethod
+    def ask(parent, cryo, last):
+        top = tk.Toplevel(parent)
+        top.title("Cryostat: Z micrometer")
+        top.transient(parent.winfo_toplevel())
+        top.resizable(False, False)
+        frm = ttk.Frame(top, padding=12)
+        frm.pack(fill="both")
+        ttk.Label(frm, text="Z micrometer reading (mm):", font=("TkDefaultFont", 10, "bold")).grid(
+            row=0, column=0, sticky="w")
+        var = tk.StringVar(value="" if last is None else f"{float(last):.2f}")
+        e = ttk.Entry(frm, textvariable=var, width=8)
+        e.grid(row=0, column=1, padx=6)
+        safe = cryo.z_top - cryo.max_safe_depth() if cryo.z_sign < 0 else None
+        lines = [f"{cryo.z_top:g} = tip level with the cryostat top (no limit at or above it).",
+                 "Below the scale (past 0)? Type 0."]
+        if safe is not None and safe > 0:
+            lines.append(f"Below about {safe:.1f} the objective is too deep to move in X/Y.")
+        ttk.Label(frm, text="\n".join(lines), foreground=C.muted, justify="left").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 6))
+        msg = ttk.Label(frm, text="", foreground=RED)
+        msg.grid(row=2, column=0, columnspan=2, sticky="w")
+        result = {}
+
+        def ok(_e=None):
+            try:
+                v = float(var.get())
+            except ValueError:
+                msg.configure(text="Type a number, e.g. 2.15")
+                return
+            if v < 0:
+                msg.configure(text="Type 0 if it reads below the scale.")
+                return
+            result["v"] = v
+            top.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e")
+        ttk.Button(btns, text="OK", command=ok).pack(side="right")
+        ttk.Button(btns, text="Cancel", command=top.destroy).pack(side="right", padx=4)
+        e.bind("<Return>", ok)
+        top.bind("<Escape>", lambda _e: top.destroy())
+        e.focus_set()
+        e.select_range(0, "end")
+        top.grab_set()
+        parent.wait_window(top)
+        return result.get("v")

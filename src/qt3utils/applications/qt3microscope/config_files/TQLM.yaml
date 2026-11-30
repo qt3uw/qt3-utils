@@ -133,7 +133,21 @@ QT3MICROSCOPE:
       class_name: EncoderlessMicrostage
       velocity: 0.5
       step: 10
-      # Travel limits in µm. Moves outside them are clamped. The cryostat
-      # needs different limits; when its values are known they go in a second
-      # set here (open question, see the "cryostat micrometer limits" thread).
+      # Travel limits in µm. Moves outside them are clamped.
       limits: {x_min: 0.0, x_max: 12000.0, y_min: 0.0, y_max: 12000.0}
+      # Cryostat mode (the "Cryostat" checkbox): the objective dips into the
+      # cryostat lid's recess (a 35.44 mm bore 1.21 mm deep, then a cone down
+      # to 25.26 mm at 4.12 mm), so moves stay inside a circle around the
+      # recess axis that shrinks as the objective goes down. Each Unlock asks
+      # for the Z micrometer reading. Values from Kendall, 2026-11-30.
+      # objective: outline of the Olympus LCPLN50XIR from its tip up
+      # ([height above tip, diameter] in mm, from Olympus' drawing): front
+      # lens Ø17.7, 0.05 mm below the Ø25 face, which bevels out to Ø29.5
+      # over 1.8 mm. See qt3microscope/cryostat.py.
+      cryostat:
+        center_um: [3679.7, 9730.5]
+        z_top: 3.2
+        z_down: decreases
+        margin_mm: 0.5
+        bore: {top_diameter: 35.44, bottom_diameter: 25.26, lip: 1.21, depth: 4.12}
+        objective: [[0, 17.7], [0.05, 17.7], [0.05, 25], [1.85, 29.5]]
