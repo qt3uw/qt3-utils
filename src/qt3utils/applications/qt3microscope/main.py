@@ -377,6 +377,81 @@ class MicroscopeWindow:
         else:
             self.hpane.forget(self.drawer)
 
+    # ----- status chips: click to go to the instrument ----------------------
+    # Chip key -> drawer/bottom section key, where the two differ.
+    CHIP_SECTIONS = {"counts": "scope", "piezo": "stage"}
+    CHIP_TABS = {"camera": "Camera"}
+
+    def go_to(self, chip_key):
+        """A chip was clicked: open its section (showing the drawer or the
+        section first if needed), bring it into view and blink its header."""
+        if chip_key == "micrometers" and getattr(self, "xy_box", None) is not None:
+            self._flash_frame(self.xy_box)
+            return
+        tab = self.CHIP_TABS.get(chip_key)
+        if tab and tab in self.tab_pages:
+            try:
+                self.tabs.select(self.tab_pages[tab])
+            except tk.TclError:
+                pass
+            return
+        key = self.CHIP_SECTIONS.get(chip_key, chip_key)
+        sec = self.sections.get(key)
+        if sec is None:
+            return
+        if key in self.popped:  # in its own window: raise that window
+            try:
+                self.window.tk.call("wm", "deiconify", sec._w)
+                self.window.tk.call("raise", sec._w)
+            except tk.TclError:
+                pass
+            sec.flash()
+            return
+        if key in self.section_shown:
+            if not self.drawer_shown.get():
+                self.drawer_shown.set(True)
+                self._toggle_drawer()
+            if not self.section_shown[key].get():
+                self.section_shown[key].set(True)
+                self._repack_drawer()
+        sec.set_open(True)
+        if key in self.section_shown:
+            self.window.after(30, lambda: self._scroll_drawer_to(sec))
+        sec.flash()
+
+    def _scroll_drawer_to(self, sec):
+        """Scroll the drawer just enough that the section's top is in view."""
+        try:
+            self.window.update_idletasks()
+            canvas = self.drawer_scroll.canvas
+            total = max(1, self.drawer_scroll.inner.winfo_height())
+            view = canvas.winfo_height()
+            top = sec.winfo_y()
+            first, last = canvas.yview()
+            shown_top, shown_bottom = first * total, last * total
+            bottom = top + min(sec.winfo_height(), view)
+            if top < shown_top or bottom > shown_bottom:
+                canvas.yview_moveto(max(0.0, (top - self.px(4)) / total))
+        except tk.TclError:
+            pass
+
+    def _flash_frame(self, frame, times=3):
+        """Blink a ttk frame's background (the XY micrometer box)."""
+        style = ttk.Style(self.window)
+        style.configure("Flash.TFrame", background=C.amber)
+        try:
+            normal = frame.cget("style") or ""
+        except tk.TclError:
+            return
+
+        def step(n):
+            if n >= 2 * times:
+                frame.configure(style=normal)
+                return
+            frame.configure(style="Flash.TFrame" if n % 2 == 0 else normal)
+            self.window.after(220 if n % 2 == 0 else 160, lambda: step(n + 1))
+        step(0)
+
     # ----- pop-out (step 8) -------------------------------------------------
     def toggle_popout(self, key):
         if key in self.popped:
@@ -633,6 +708,8 @@ class MicroscopeWindow:
         self._attach_scan_tabs(hw)
         self._attach_camera_tab(hw)
         self._attach_auto_mirrors()
+        for key, chip in self.chips.items():
+            chip.on_click(lambda k=key: self.go_to(k))
         if getattr(self.hub, "joystick", None) is not None:
             self.hub.joystick.launch()  # micrometers by default, or the last owner within 2 h
 

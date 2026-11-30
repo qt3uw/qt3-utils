@@ -42,6 +42,12 @@ class StatusChip(tk.Frame):
             self.dot.create_arc(m, m, d - m, d - m, start=45, extent=180, fill=color, outline="", style="pieslice")
             self.dot.create_arc(m, m, d - m, d - m, start=225, extent=180, fill=color2, outline="", style="pieslice")
 
+    def on_click(self, fn):
+        """Run fn when the chip is clicked (anywhere on it)."""
+        for w in (self, self.dot, *self.winfo_children()):
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda e: fn(), add="+")
+
     def set(self, value, color=GRAY, color2=None):
         """color2: a second color for the other half of the dot."""
         self.value.config(text=value)
@@ -126,6 +132,33 @@ class CollapsibleSection(tk.Frame):
 
     def set_summary(self, text):
         self.summary.config(text=text)
+
+    def flash(self, times=3, on_ms=220, off_ms=160):
+        """Blink the header a few times to draw the eye to this section."""
+        widgets = [self.header, self.arrow, self.title, self.summary, self.quick]
+        if self.pop_btn is not None:
+            widgets.append(self.pop_btn)
+        if getattr(self, "_flashing", False):
+            return
+        self._flashing = True
+        normal = [w.cget("bg") for w in widgets]
+
+        def paint(on):
+            for w, bg in zip(widgets, normal):
+                try:
+                    w.configure(bg=C.amber if on else bg)
+                except tk.TclError:
+                    pass
+
+        def step(n):
+            if n >= 2 * times:
+                paint(False)
+                self._flashing = False
+                return
+            on = n % 2 == 0
+            paint(on)
+            self.after(on_ms if on else off_ms, lambda: step(n + 1))
+        step(0)
 
     def _refresh(self):
         self.arrow.config(text="▼" if self._open else "▶")
