@@ -606,7 +606,11 @@ class MicroscopeWindow:
                 self._panel_failed("santec", e)
         if "power" in self.sections and "power" in hw:
             try:
-                from qt3utils.applications.qt3microscope.panels.power import PowerPanel
+                if hw["power"].get("model") == "qt3power":  # TQLM: qt3power's calibrations and optics
+                    from qt3utils.applications.qt3microscope.panels.power_cal import (
+                        CalibratedPowerPanel as PowerPanel)
+                else:
+                    from qt3utils.applications.qt3microscope.panels.power import PowerPanel
                 self._clear_note("power")
                 self.power_panel = PowerPanel(self.sections["power"], self.hub, hw["power"],
                                               set_status=self._chip_setter("power"),

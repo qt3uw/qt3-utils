@@ -263,7 +263,8 @@ class ToolTip:
         self._tip = tw = tk.Toplevel(self.widget)
         tw.wm_overrideredirect(True)
         tw.wm_geometry(f"+{x}+{y}")
-        tk.Label(tw, text=self.text, justify="left", background=C.tooltip, relief="solid",
+        text = self.text() if callable(self.text) else self.text  # text may be a function
+        tk.Label(tw, text=text, justify="left", background=C.tooltip, relief="solid",
                  borderwidth=1, wraplength=self.wrap, padx=6, pady=4).pack()
 
     def _hide(self, _event=None):

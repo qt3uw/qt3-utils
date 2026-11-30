@@ -29,7 +29,7 @@ QT3MICROSCOPE:
   drawer:
     - {key: santec, label: "Santec", open: true}
     - {key: flippers, label: "Flip mirrors", open: true}
-    - {key: power, label: "Power at objective", open: true, note: "qt3power moves here in a later TQLM step. Use the qt3power app for now."}
+    - {key: power, label: "Power at objective", open: true}
     - {key: superk, label: "SuperK", open: false, hidden: true, note: "qt3chromatune moves here in a later TQLM step."}
     - {key: stage, label: "Stage (piezos)", open: false}
     - {key: pulseblaster, label: "Pulse Blaster", open: false, hidden: true, note: "qt3pb moves here in a later TQLM step."}
@@ -42,6 +42,21 @@ QT3MICROSCOPE:
     # 2026-11-18). Each unit answers one program at a time, so close the
     # qt3santec app first. auto_connect: reconnect at launch if it was
     # connected when the window last closed.
+    # Power at objective (formerly the qt3power app): photodiodes behind the
+    # beam samplers, read in hardware-timed bursts, converted with qt3power's
+    # calibrations and optics model (shared files in ~/.qt3utils). source:
+    # santec takes that detector's wavelength from the Santec drawer. Channels
+    # as qt3power's defaults. hidden: true leaves a detector out.
+    power:
+      model: qt3power
+      device: Dev1
+      interval_ms: 300
+      burst_samples: 5000
+      burst_rate_hz: 99991.0
+      auto_start: true
+      detectors:
+        - {name: PDA50B2, channel: ai2, label: "PDA50B2 (Santec)", source: santec}
+        - {name: PDA100A2, channel: ai0, label: "PDA100A2 (SuperK)"}
     santec:
       auto_connect: true
       switch: {ip: "192.168.0.94", port: 5020}
