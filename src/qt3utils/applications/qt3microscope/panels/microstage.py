@@ -37,6 +37,7 @@ import importlib
 import json
 import logging
 import os
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -165,6 +166,9 @@ class MicrostagePanel(ttk.Frame):
             self.cryo_var = tk.BooleanVar(value=self.cryo_on)
             ttk.Checkbutton(bottom, text="Cryostat", variable=self.cryo_var,
                             command=self._cryo_toggled).pack(side="right", padx=(0, 4))
+        # Joystick speed, on its own line, only while the joystick is on.
+        self.js_speed = ttk.Label(self, foreground=C.muted)
+        self._js_speed_txt = None
         self.note = ttk.Label(self, foreground=C.muted, wraplength=int(380 * scale), justify="left")
         self.note.pack(anchor="w", pady=(2, 0))
         lim = self.limits
@@ -472,7 +476,7 @@ class MicrostagePanel(ttk.Frame):
     def _js_toggled(self):
         if not self.js_var.get():
             self.jc.release("micrometers")
-            self.js_chk.configure(text="Joystick")
+            self._js_speed_show(None)
             return
         why = self.jc.take("micrometers")
         if why:
@@ -482,31 +486,56 @@ class MicrostagePanel(ttk.Frame):
         self._js_refused = False
         print("XY micrometers: joystick on.")
 
+    def _js_speed_show(self, um_s):
+        """'Joystick speed: up to 120 µm/s' under the controls, or hidden (None)."""
+        txt = None if um_s is None else f"Joystick speed: up to {um_s:.0f} µm/s (+/− lever)"
+        if txt == self._js_speed_txt:
+            return
+        self._js_speed_txt = txt
+        if txt is None:
+            self.js_speed.pack_forget()
+        else:
+            self.js_speed.configure(text=txt)
+            if not self.js_speed.winfo_ismapped():
+                self.js_speed.pack(anchor="w", before=self.note)
+
     def _js_released(self, reason):
         self.js_var.set(False)
-        self.js_chk.configure(text="Joystick")
+        self._js_speed_show(None)
         if "unplugged" in reason:
             self._warn("Joystick unplugged: turned off.")
 
     def _js_tick(self, tilt, fine, speed):
-        self.js_chk.configure(text=f"Joystick {speed * 100:.0f}%")
+        """Tilt sets a speed (µm/s); the distance it covers while the stage is
+        busy with the previous move is added up and sent as the next move."""
+        self._js_speed_show(float(self.js_cfg.get("max_speed_um_s", 300.0)) * speed)
         c = self.js_cfg
         # Stick left reads -x and is ◀ (+X); forward reads -y and is ▲ (+Y).
         vx = -tilt["x"] if c.get("invert_x", True) else tilt["x"]
         vy = -tilt["y"] if c.get("invert_y", True) else tilt["y"]
         if vx == 0 and vy == 0:
             self._js_refused = False
+            self._js_acc = [0.0, 0.0]  # stick let go: stop, don't finish what built up
+            self._js_t = time.monotonic()
             return
         if self.locked:
             if not self._js_refused:
                 self._warn("Microstage locked: unlock to move with the joystick.")
                 self._js_refused = True
             return
-        if self.busy or self.stage is None or self.position[0] is None:
+        if self.stage is None or self.position[0] is None:
             return
-        step = float(c.get("max_step_um", 200.0)) * speed / (10.0 if fine else 1.0)
-        lo = float(c.get("min_step_um", 1.0))
-        vec = tuple(0.0 if v == 0 else (1 if v > 0 else -1) * max(lo, abs(v) * step) for v in (vx, vy))
+        rate = float(c.get("max_speed_um_s", 300.0)) * speed / (10.0 if fine else 1.0)
+        now = time.monotonic()
+        dt = min(0.2, max(0.0, now - getattr(self, "_js_t", now - self.jc.poll_ms / 1000.0)))
+        self._js_t = now
+        cap = rate * float(c.get("max_lag_s", 0.5))  # never more than this much in hand
+        acc = getattr(self, "_js_acc", [0.0, 0.0])
+        acc = [max(-cap, min(cap, a + v * rate * dt)) for a, v in zip(acc, (vx, vy))]
+        self._js_acc = acc
+        if self.busy or max(abs(a) for a in acc) < float(c.get("min_step_um", 0.5)):
+            return
+        vec = tuple(acc)
         x, y = self.position
         if self.cryo_on and self.cryo_radius is not None:
             # Near the circle's edge, shorten the step so the stage creeps up to it.
@@ -514,6 +543,7 @@ class MicrostagePanel(ttk.Frame):
                 if self.cryo.path((x, y), (x + vec[0] * f, y + vec[1] * f), self.cryo_radius):
                     vec = (vec[0] * f, vec[1] * f)
                     break
+        self._js_acc = [0.0, 0.0]
         if not self.goto(x + vec[0], y + vec[1], quiet=True):
             self._js_refused = True
 

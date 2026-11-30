@@ -148,6 +148,10 @@ class StagePanel:
                                           command=self._js_toggled)
             self.js_chk.pack(side="right")
             self.jc.register("piezos", self._js_tick, self._js_released)
+            # Joystick speed, on its own line under this row, only while it's on.
+            self.js_speed = ttk.Label(body, foreground=GRAY)
+            self._js_speed_txt = None
+            self._js_speed_after = keys
             self._js_said = ""
 
         self.msg_var = tk.StringVar(value=self._hardware_text())
@@ -312,7 +316,7 @@ class StagePanel:
     def _js_toggled(self):
         if not self.js_var.get():
             self.jc.release("piezos")
-            self.js_chk.configure(text="Joystick")
+            self._js_speed_show(None)
             return
         why = self.jc.take("piezos")
         if why:
@@ -324,9 +328,22 @@ class StagePanel:
         hint = f"stick {labels[0]}/{labels[1]}" + (f", twist {labels[2]}" if len(labels) > 2 else "")
         self.msg_var.set(f"Joystick: {hint}; +/- lever sets the speed, trigger for fine.")
 
+    def _js_speed_show(self, um_s):
+        """'Joystick speed: up to 4 µm/s' under the key row, or hidden (None)."""
+        txt = None if um_s is None else f"Joystick speed: up to {um_s:.2g} µm/s (+/− lever)"
+        if txt == self._js_speed_txt:
+            return
+        self._js_speed_txt = txt
+        if txt is None:
+            self.js_speed.pack_forget()
+        else:
+            self.js_speed.configure(text=txt)
+            if not self.js_speed.winfo_ismapped():
+                self.js_speed.pack(anchor="w", after=self._js_speed_after)
+
     def _js_released(self, reason):
         self.js_var.set(False)
-        self.js_chk.configure(text="Joystick")
+        self._js_speed_show(None)
         self.msg_var.set(f"Joystick off: {reason}.")
 
     def _js_say(self, text):
@@ -335,7 +352,7 @@ class StagePanel:
             self.msg_var.set(text)
 
     def _js_tick(self, tilt, fine, speed):
-        self.js_chk.configure(text=f"Joystick {speed * 100:.0f}%")
+        self._js_speed_show(float(self.js_cfg.get("max_speed_um_s", 10.0)) * speed)
         c = self.js_cfg
         # Directions (profile stage: joystick:): invert_x/invert_y flip the
         # stick; z_up is the sign of a piezo Z change that raises the

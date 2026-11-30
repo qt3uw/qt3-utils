@@ -164,10 +164,10 @@ QT3MICROSCOPE:
       # ([height above tip, diameter] in mm, from Olympus' drawing): front
       # lens Ø17.7, 0.05 mm below the Ø25 face, which bevels out to Ø29.5
       # over 1.8 mm. See qt3microscope/cryostat.py.
-      # Joystick in the XY box (hardware: joystick: below): up to max_step_um
-      # per move at full tilt with the +/- lever at "+"; stick left is ◀ (+X),
-      # forward is ▲ (+Y).
-      joystick: {invert_x: true, invert_y: true, max_step_um: 200, min_step_um: 1}
+      # Joystick in the XY box (hardware: joystick: below): speed in µm/s at
+      # full tilt with the +/- lever at "+" (the stage's velocity above caps
+      # it); stick left is ◀ (+X), forward is ▲ (+Y).
+      joystick: {invert_x: true, invert_y: true, max_speed_um_s: 300, min_step_um: 0.5}
       cryostat:
         center_um: [3679.7, 9730.5]
         z_top: 3.2
