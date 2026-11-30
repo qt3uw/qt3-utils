@@ -108,12 +108,19 @@ QT3MICROSCOPE:
       auto:
         camera: {M6: up}
         counter: {M6: down, M7: up}
+      # Presets sorted by excitation, VQLM-style labels (Kendall, 2026-11-30):
+      # the four Laser presets first, then the four WL (white light) ones.
+      # M8 picks the excitation (down = laser, up = WL); M5, M6 and M7 pick
+      # the detector.
       presets:
-        - {label: "White Light", targets: {M6: up, M8: up}}
-        - {label: "Camera", targets: {M6: up, M8: down}}
-        - {label: "SNSPD", targets: {M6: down, M7: up, M8: down}}
-        - {label: "Photodiode", targets: {M6: down, M7: down, M5: up}}
-        - {label: "Spectrometer", targets: {M5: down, M6: down, M7: down, M8: down}}
+        - {label: "Laser - Camera", targets: {M6: up, M8: down}}
+        - {label: "Laser - SNSPD", targets: {M6: down, M7: up, M8: down}}
+        - {label: "Laser - Photodiode", targets: {M5: up, M6: down, M7: down, M8: down}}
+        - {label: "Laser - Spectrometer", targets: {M5: down, M6: down, M7: down, M8: down}}
+        - {label: "WL - Camera", targets: {M6: up, M8: up}}
+        - {label: "WL - SNSPD", targets: {M6: down, M7: up, M8: up}}
+        - {label: "WL - Photodiode", targets: {M5: up, M6: down, M7: down, M8: up}}
+        - {label: "WL - Spectrometer", targets: {M5: down, M6: down, M7: down, M8: up}}
     # XY micrometers (MCL MicroDrive, formerly qt3move's microstage), always
     # on screen beside the scope. Positions in µm from the homed corner.
     # The stage has no encoders: the last position, whether it was homed and
