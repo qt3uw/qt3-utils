@@ -9,9 +9,10 @@ QT3MICROSCOPE:
   # Status strip along the top, left to right.
   status:
     - {key: santec, label: "Santec"}
-    - {key: superk, label: "SuperK"}
+    - {key: superk, label: "SuperK", hidden: true}  # hidden for now (Kendall, 2026-11-30)
     - {key: power, label: "P obj"}
     - {key: counts, label: "Scope - SNSPD"}
+    - {key: micrometers, label: "Micrometers"}
     - {key: piezo, label: "Piezo"}
     - {key: flippers, label: "Flippers"}
     - {key: camera, label: "Camera"}
@@ -29,7 +30,7 @@ QT3MICROSCOPE:
     - {key: santec, label: "Santec", open: true, note: "qt3santec moves here in a later TQLM step. Use the qt3santec app for now."}
     - {key: flippers, label: "Flip mirrors", open: true}
     - {key: power, label: "Power at objective", open: true, note: "qt3power moves here in a later TQLM step. Use the qt3power app for now."}
-    - {key: superk, label: "SuperK", open: false, note: "qt3chromatune moves here in a later TQLM step."}
+    - {key: superk, label: "SuperK", open: false, hidden: true, note: "qt3chromatune moves here in a later TQLM step."}
     - {key: stage, label: "Stage (piezos)", open: false}
     - {key: pulseblaster, label: "Pulse Blaster", open: false, hidden: true, note: "qt3pb moves here in a later TQLM step."}
 

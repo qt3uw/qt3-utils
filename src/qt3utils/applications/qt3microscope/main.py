@@ -185,6 +185,8 @@ class MicroscopeWindow:
         strip = tk.Frame(self.window, bd=1, relief="raised", padx=6, pady=4)
         strip.pack(side="top", fill="x")
         for item in self.profile.get("status", []):
+            if item.get("hidden"):  # hidden: true leaves the chip out
+                continue
             chip = StatusChip(strip, item["label"])
             chip.pack(side="left", padx=3)
             self.chips[item["key"]] = chip
@@ -258,7 +260,8 @@ class MicroscopeWindow:
             if ms_cfg:
                 try:
                     from qt3utils.applications.qt3microscope.panels.microstage import MicrostagePanel
-                    self.xy_box = MicrostagePanel(frame, self.hub, ms_cfg, setup=self.setup, scale=self.scale)
+                    self.xy_box = MicrostagePanel(frame, self.hub, ms_cfg, setup=self.setup, scale=self.scale,
+                                                  set_status=self._chip_setter("micrometers"))
                 except Exception:
                     logger.exception("XY micrometer box failed to start")
             if self.xy_box is None:  # no hardware in the profile: layout only
@@ -311,8 +314,9 @@ class MicroscopeWindow:
             sec = CollapsibleSection(scroll.inner, item["label"],
                                      start_open=self._start_open(key, item.get("open", False)),
                                      on_popout=lambda k=key: self.toggle_popout(k))
-            # hidden: true leaves a section out of the drawer until View > Drawer sections shows it.
-            shown = self.saved.get("shown", {}).get(key, not item.get("hidden", False))
+            # hidden: true leaves a section out of the drawer at every launch;
+            # View > Drawer sections can still show it for that session.
+            shown = False if item.get("hidden") else self.saved.get("shown", {}).get(key, True)
             var = tk.BooleanVar(value=shown)
             self.section_shown[item["key"]] = var
             self.drawer_order.append(item["key"])

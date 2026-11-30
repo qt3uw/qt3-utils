@@ -53,7 +53,9 @@ TYPING_CLASSES = {"Entry", "TEntry", "Spinbox", "TSpinbox", "Text", "TCombobox"}
 
 
 class MicrostagePanel(ttk.Frame):
-    def __init__(self, parent, hub, cfg, setup="TQLM", scale=1.0):
+    def __init__(self, parent, hub, cfg, setup="TQLM", scale=1.0, set_status=None):
+        # Status chip "Micrometers": X Y in mm, like the piezo chip.
+        self.set_status = set_status or (lambda value, color: None)
         self.jc = getattr(hub, "joystick", None)
         super().__init__(parent, padding=(10, 4), relief="solid", borderwidth=1, takefocus=1)
         self.owns_arrow_keys = True  # the piezo stage leaves arrow keys alone while this has focus
@@ -207,6 +209,11 @@ class MicrostagePanel(ttk.Frame):
             self.z_btn.configure(state="normal" if (self.cryo_on and not self.locked) else "disabled")
         for axis, val in zip(("x", "y"), self.position):
             self.readouts[axis].configure(text="—" if val is None else f"{val:.1f}")
+        if self.position[0] is None or self.stage is None:
+            self.set_status("—" if self.stage is None else "?", GRAY)
+        else:
+            mm = " ".join(f"{v / 1000:.3f}" for v in self.position)
+            self.set_status(mm, GREEN if self.homed else ORANGE)  # orange: not homed, so not trusted
         if self.stage is None:
             return
         if self.busy:
