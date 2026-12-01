@@ -91,6 +91,13 @@ XY_SETTLE_S = 0.4  # after each move, before averaging
 XY_AVERAGE_S = 0.6  # meter readings averaged per position
 XY_IMPROVE = 0.003  # a step must raise the reading by this fraction to count
 
+# Measure Dark with the meter connected: wait until the meter has stopped falling (two 2 s
+# averages agree within 1% or 0.5 uW), at most METER_DARK_TIMEOUT_S, and warn above
+# METER_DARK_WARN_MW (room light on the sensor is normally a few uW at most).
+METER_DARK_ABS_TOL_MW = 0.0005
+METER_DARK_TIMEOUT_S = 30.0
+METER_DARK_WARN_MW = 0.02
+
 
 def xy_search(x0: float, y0: float, range_um: float):
     """Hill-climb generator: yields (x, y) to measure, receives the meter reading there.
@@ -1309,7 +1316,9 @@ class CalibrationWindow:
 
         frm = check_row(4, "dark")
         tk.Label(frm, text="Laser off, room lights as during use (not the sensor covered):").pack(side="left")
-        tk.Button(frm, text="Measure Dark", command=self.measure_dark).pack(side="left", padx=4)
+        self.btn_dark = tk.Button(frm, text="Measure Dark", command=self.measure_dark)
+        self.btn_dark.pack(side="left", padx=4)
+        self._dark_wait: Optional[float] = None
         self.lbl_dark = tk.Label(frm, text="not measured")
         self.lbl_dark.pack(side="left", padx=4)
 
@@ -1513,17 +1522,77 @@ class CalibrationWindow:
         return v1 if name == "PDA50B2" else v2
 
     def measure_dark(self) -> None:
+        if getattr(self, "_dark_wait", None) is not None:
+            return
+        if not self._meter_connected():
+            self._finish_dark([])
+            return
+        # The meter responds slowly after the laser goes off: wait until it stops falling.
+        self.meter.clear_history()
+        self._dark_wait = time.monotonic()
+        self.btn_dark.config(state="disabled")
+        self._poll_dark()
+
+    def _poll_dark(self) -> None:
+        t0 = self._dark_wait
+        if t0 is None or not self.win.winfo_exists():
+            return
+        waited = time.monotonic() - t0
+        if not self._meter_connected():
+            self._dark_wait = None
+            self.btn_dark.config(state="normal")
+            self._finish_dark([])
+            return
+        both = self.meter.recent(2 * SETTLE_WINDOW_S)
+        last = self.meter.recent(SETTLE_WINDOW_S)
+        prev = both[: len(both) - len(last)]
+        if waited >= SETTLE_MIN_S and len(prev) >= 3 and len(last) >= 3:
+            m_prev, m_last = sum(prev) / len(prev), sum(last) / len(last)
+            if abs(m_last - m_prev) <= max(0.01 * abs(m_last), METER_DARK_ABS_TOL_MW):
+                self._dark_wait = None
+                self.btn_dark.config(state="normal")
+                self._finish_dark(last)
+                return
+        if waited > METER_DARK_TIMEOUT_S:
+            self._dark_wait = None
+            self.btn_dark.config(state="normal")
+            if messagebox.askyesno(
+                "Measure Dark", f"The power meter is still changing after {METER_DARK_TIMEOUT_S:g} s. "
+                "Is the laser off?\n\nYes: use its last readings anyway. No: cancel.", parent=self.win,
+            ):
+                self._finish_dark(last)
+            else:
+                self._show_dark()
+            return
+        cur = self.meter.state.power_mw
+        self.lbl_dark.config(text=f"waiting for the meter to settle ({waited:.0f} s"
+                             + (f", {cur * 1000:.3g} \u00b5W)" if cur is not None else ")"))
+        self.win.after(250, self._poll_dark)
+
+    def _finish_dark(self, settled: List[float]) -> None:
         use_meter = self._meter_connected()
         if use_meter:
             self.meter.start_capture()
         v = self._read_voltage("Measure Dark")
-        readings = self.meter.stop_capture() if use_meter else []
+        readings = (self.meter.stop_capture() + list(settled)) if use_meter else []
         if v is None:
+            self._show_dark()
             return
-        self.dark_v[self._name()] = v
+        name = self._name()
+        meter_dark = sum(readings) / len(readings) if readings else None
+        if meter_dark is not None and meter_dark > METER_DARK_WARN_MW:
+            if not messagebox.askyesno(
+                "Measure Dark",
+                f"The power meter reads {meter_dark * 1000:.3g} \u00b5W with the laser supposedly off. Room "
+                "light is normally a few \u00b5W at most, so the laser may still be reaching it.\n\n"
+                "Yes: subtract it anyway. No: don't subtract a meter dark (photodiode dark still saved).",
+                parent=self.win,
+            ):
+                meter_dark = None
+        self.dark_v[name] = v
         # The meter's own reading with the laser off (room light on the sensor), subtracted from
         # every meter-filled point.
-        self.meter_dark_mw[self._name()] = sum(readings) / len(readings) if readings else None
+        self.meter_dark_mw[name] = meter_dark
         self._show_dark()
         self.checks["dark"].set(True)
 
