@@ -40,6 +40,8 @@ from qt3utils.applications.qt3power.santec import laser_config as santec_laser_c
 from qt3utils.applications.qt3power.santec import read_santec_wavelength
 from qt3utils.applications.qt3power.superk import (
     DEFAULT_CONNECTION as SUPERK_DEFAULT_CONNECTION,
+    SimulatedSuperKFilterControl,
+    SuperKFilterControl,
     read_superk_settings,
 )
 from qt3utils.applications.qt3power.pm100d import MeterWorker, PM100D, SimulatedPM100D
@@ -67,6 +69,48 @@ METER_POLL_MS = 200
 # The meter counts as set to the laser wavelength when its readback is this close.
 METER_WL_TOLERANCE_NM = 0.5
 METER_LOG_PATH = Path.home() / ".qt3utils" / "qt3power_meter_log.csv"
+
+# Automatic sweep (SuperK + meter). A point is recorded once the meter has been steady:
+# at least SETTLE_MIN_S after the change, and the last SETTLE_WINDOW_S of readings within
+# SETTLE_TOL of each other. After SETTLE_TIMEOUT_S the sweep pauses and asks.
+SETTLE_MIN_S = 3.0
+SETTLE_WINDOW_S = 2.0
+SETTLE_TOL = 0.01
+SETTLE_TIMEOUT_S = 45.0
+SWEEP_POLL_MS = 250
+DEFAULT_SWEEP_WAVELENGTHS = "500-750:25, 800-950:50, 980, 1000"
+DEFAULT_SWEEP_POWERS = "1, 0.5, 0.15"
+
+
+def parse_wavelength_list(text: str) -> List[float]:
+    """'500-750:25, 800, 980' -> [500, 525, ..., 750, 800, 980]. Ranges include both ends."""
+    out: List[float] = []
+    for part in text.replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part[1:]:
+            rng, _, step = part.partition(":")
+            a, b = (float(x) for x in rng.split("-", 1))
+            step_f = float(step) if step else 25.0
+            if step_f <= 0 or b < a:
+                raise ValueError(f"bad range '{part}'")
+            n = int(round((b - a) / step_f))
+            out.extend(a + i * step_f for i in range(n + 1))
+            if abs(out[-1] - b) > 1e-6 and out[-1] < b:
+                out.append(b)
+        else:
+            out.append(float(part))
+    if not out:
+        raise ValueError("no wavelengths")
+    return out
+
+
+def parse_number_list(text: str) -> List[float]:
+    vals = [float(x) for x in text.replace(";", ",").split(",") if x.strip()]
+    if not vals or any(v <= 0 for v in vals):
+        raise ValueError("give one or more positive numbers")
+    return vals
 
 # Laser read by each detector; its "Read ..." button fills that detector's boxes.
 SUPERK_DETECTOR = "PDA100A2"  # NKT SuperK CHROMATUNE
@@ -386,7 +430,7 @@ class PowerMonitorApp:
             ("PDA50B2", SANTEC_DETECTOR, "Santec", "#0044aa",
              self._prepare_santec_read, self._read_santec, None),
             ("PDA100A2", SUPERK_DETECTOR, "SuperK", "#006600",
-             lambda: dict(self.superk_connection), self._read_superk, self.open_superk_settings),
+             self._prepare_superk_read, self._read_superk, self.open_superk_settings),
         ):
             frame = tk.LabelFrame(main_frame, text=f"{name} ({title})", font=("Arial", 10, "bold"))
             frame.pack(fill="x", pady=5)
@@ -631,6 +675,12 @@ class PowerMonitorApp:
             detail=f"SuperK (last read): {r.center_nm:g} nm, {r.bandwidth_nm:g} nm wide, rep {rep}",
         )
 
+    def _prepare_superk_read(self) -> dict:
+        cw = self.calibration_window
+        if cw is not None and cw.superk is not None:
+            raise SourceBusy("The Calibrate window holds the SuperK link (sweep). Disconnect it there first.")
+        return dict(self.superk_connection)
+
     def _prepare_santec_read(self) -> list:
         if santec_daq_busy() and not self.var_ignore_santec_lock.get():
             raise SourceBusy("qt3santec is sweeping; the wavelength is changing. Try again after the sweep.")
@@ -679,8 +729,9 @@ class PowerMonitorApp:
             entries[key] = ent
         tk.Label(
             win,
-            text="Read-only: qt3power never writes to the laser.\n"
-            "Close NKT CONTROL's Ethernet connection first.",
+            text="The main window only reads the laser. The Calibrate window's sweep sets\n"
+            "only the filter wavelength, bandwidth and power (never emission).\n"
+            "Close NKT CONTROL's Ethernet connection first. Laser IP SIM = simulator.",
             fg="#555555",
             justify="left",
         ).grid(row=len(fields), column=0, columnspan=2, sticky="w", padx=5, pady=4)
@@ -1310,6 +1361,8 @@ class CalibrationWindow:
             self.tree.column(c, width=w, anchor="center")
         self.tree.pack(fill="both", expand=True, padx=4, pady=4)
 
+        self._build_sweep_frame()
+
         bottom = tk.Frame(self.win)
         bottom.pack(fill="x", padx=10, pady=(0, 8))
         self.btn_save = tk.Button(bottom, text="Save", command=self._save)
@@ -1586,6 +1639,315 @@ class CalibrationWindow:
         self._update_points_state()
         self.app._refresh_conversion_display()
 
+    # ---- automatic sweep (SuperK + meter) ----
+
+    def _build_sweep_frame(self) -> None:
+        self.superk: Optional[SuperKFilterControl] = None
+        self._superk_original = None  # filter settings at connect, restored afterward
+        self._sweep: Optional[dict] = None
+        frm = tk.LabelFrame(self.win, text="3. Automatic sweep (SuperK + power meter)", font=("Arial", 10, "bold"))
+        frm.pack(fill="x", padx=10, pady=4)
+
+        r1 = tk.Frame(frm)
+        r1.pack(fill="x", padx=4, pady=2)
+        tk.Label(r1, text="SuperK:").pack(side="left")
+        self.btn_superk = tk.Button(r1, text="Connect", command=self.toggle_superk)
+        self.btn_superk.pack(side="left", padx=4)
+        self.lbl_superk = tk.Label(r1, text="not connected (close NKT CONTROL's Ethernet link first)", fg="#555555")
+        self.lbl_superk.pack(side="left", padx=4)
+
+        r2 = tk.Frame(frm)
+        r2.pack(fill="x", padx=4, pady=2)
+        tk.Label(r2, text="Wavelengths (nm):").pack(side="left")
+        self.ent_sweep_wl = tk.Entry(r2, width=34)
+        self.ent_sweep_wl.insert(0, load_settings().get("sweep_wavelengths", DEFAULT_SWEEP_WAVELENGTHS))
+        self.ent_sweep_wl.pack(side="left", padx=4)
+        tk.Label(r2, text="Powers:").pack(side="left", padx=(8, 0))
+        self.ent_sweep_p = tk.Entry(r2, width=14)
+        self.ent_sweep_p.insert(0, load_settings().get("sweep_powers", DEFAULT_SWEEP_POWERS))
+        self.ent_sweep_p.pack(side="left", padx=4)
+        self.var_sweep_frac = tk.BooleanVar(value=load_settings().get("sweep_fractions", True))
+        tk.Radiobutton(r2, text="x max available", variable=self.var_sweep_frac, value=True).pack(side="left")
+        tk.Radiobutton(r2, text="mW", variable=self.var_sweep_frac, value=False).pack(side="left")
+        _attach_tooltip(
+            r2,
+            "Wavelengths: values and ranges, e.g. 500-750:25, 800, 980 (ranges include both ends).\n"
+            "Powers: SuperK power setpoints, either fractions of the maximum the SuperK reports for that "
+            "wavelength and bandwidth (1, 0.5, 0.15 = max, half, about 1/7) or mW.\n"
+            "Bandwidth: the Linewidth box above.",
+        )
+
+        r3 = tk.Frame(frm)
+        r3.pack(fill="x", padx=4, pady=(2, 4))
+        self.btn_sweep = tk.Button(r3, text="Start Sweep", command=self.start_sweep, bg="#ccffcc")
+        self.btn_sweep.pack(side="left")
+        self.btn_sweep_stop = tk.Button(r3, text="Stop", command=lambda: self.stop_sweep("stopped"),
+                                        state="disabled")
+        self.btn_sweep_stop.pack(side="left", padx=4)
+        self.lbl_sweep = tk.Label(r3, text="", fg="#555555", justify="left", anchor="w")
+        self.lbl_sweep.pack(side="left", padx=8)
+        _attach_tooltip(
+            r3,
+            f"For each wavelength and power: set the SuperK filter, wait for its motors, set the meter, "
+            f"then wait until the meter is steady (at least {SETTLE_MIN_S:g} s, last {SETTLE_WINDOW_S:g} s "
+            f"within {SETTLE_TOL * 100:g}%), and Read DAQ + Add with the meter's reading. The SuperK's "
+            "original filter settings are restored at the end. Emission is never touched.",
+        )
+        self._update_sweep_state()
+
+    def _update_sweep_state(self) -> None:
+        running = self._sweep is not None
+        can = self.superk is not None and self._meter_connected() and not running
+        self.btn_sweep.config(state="normal" if can else "disabled")
+        self.btn_sweep_stop.config(state="normal" if running else "disabled")
+        if not running and self.superk is not None and not self._meter_connected():
+            self.lbl_sweep.config(text="Connect the power meter (above) to sweep.")
+
+    def _superk_call(self, future, on_done, what: str) -> None:
+        """Poll a SuperK future from the Tk loop; on error stop any sweep and report."""
+        def poll() -> None:
+            if not self.win.winfo_exists():
+                return
+            if not future.done():
+                self.win.after(50, poll)
+                return
+            try:
+                result = future.result()
+            except Exception as e:
+                self.lbl_superk.config(text=f"{what} failed: {e}", fg="red")
+                if self._sweep is not None:
+                    self.stop_sweep(f"stopped: SuperK {what} failed")
+                return
+            on_done(result)
+        poll()
+
+    def _show_superk_state(self, st) -> None:
+        emission = {True: "on", False: "OFF", None: "?"}[st.emission_on]
+        parts = [f"{st.center_nm:g} nm, {st.bandwidth_nm:g} nm wide"]
+        if st.power_setpoint_mw is not None:
+            parts.append(f"set {st.power_setpoint_mw:.3g} mW")
+        if st.est_max_mw is not None:
+            parts.append(f"max {st.est_max_mw:.3g} mW")
+        parts.append(f"emission {emission}")
+        if st.power_mode:
+            parts.append(f"mode {st.power_mode}")
+        if st.watchdog_s:
+            parts.append(f"watchdog {st.watchdog_s} s")
+        self.lbl_superk.config(text=", ".join(parts), fg="red" if st.emission_on is False else "#006600")
+
+    def toggle_superk(self) -> None:
+        if self._sweep is not None:
+            return
+        if self.superk is not None:
+            self._disconnect_superk()
+            return
+        conn = dict(self.app.superk_connection)
+        cls = SimulatedSuperKFilterControl if conn.get("laser_ip") == "SIM" else SuperKFilterControl
+        ctl = cls(conn)
+        self.btn_superk.config(state="disabled")
+        self.lbl_superk.config(text="connecting...", fg="#555555")
+
+        def done(st) -> None:
+            self.superk = ctl
+            self._superk_original = st
+            self.btn_superk.config(text="Disconnect", state="normal")
+            self._show_superk_state(st)
+            self._update_sweep_state()
+
+        def poll() -> None:
+            if not fut.done():
+                self.win.after(50, poll)
+                return
+            self.btn_superk.config(state="normal")
+            try:
+                done(fut.result())
+            except Exception as e:
+                self.lbl_superk.config(text=f"connect failed: {e}", fg="red")
+        fut = ctl.open()
+        poll()
+
+    def _disconnect_superk(self, restore: bool = False) -> None:
+        ctl, orig = self.superk, self._superk_original
+        self.superk = None
+        if ctl is None:
+            return
+        if restore and orig is not None:
+            ctl.set_filter(orig.center_nm, orig.bandwidth_nm, orig.power_setpoint_mw)
+        ctl.close()  # queued after the restore on the same worker thread
+        self.btn_superk.config(text="Connect")
+        self.lbl_superk.config(text="not connected", fg="#555555")
+        self._update_sweep_state()
+
+    def start_sweep(self) -> None:
+        name = self._name()
+        if name != SUPERK_DETECTOR:
+            messagebox.showerror("Sweep", f"The sweep uses the SuperK: select {SUPERK_DETECTOR} above.",
+                                 parent=self.win)
+            return
+        if not (all(v.get() for v in self.checks.values()) and self.dark_v[name] is not None):
+            messagebox.showerror("Sweep", "Finish the setup checks (including Measure Dark) first.",
+                                 parent=self.win)
+            return
+        try:
+            wls = parse_wavelength_list(self.ent_sweep_wl.get())
+            powers = parse_number_list(self.ent_sweep_p.get())
+        except ValueError as e:
+            messagebox.showerror("Sweep", f"Check the wavelengths and powers: {e}", parent=self.win)
+            return
+        if self.var_sweep_frac.get() and max(powers) > 1:
+            messagebox.showerror("Sweep", "Fractions of max must be at most 1.", parent=self.win)
+            return
+        try:
+            update_settings({"sweep_wavelengths": self.ent_sweep_wl.get(), "sweep_powers": self.ent_sweep_p.get(),
+                             "sweep_fractions": self.var_sweep_frac.get()})
+        except OSError:
+            pass
+        bandwidth = self.app.linewidths[name] or 10.0
+        n = len(wls) * len(powers)
+        if not messagebox.askyesno(
+            "Sweep",
+            f"Record {n} points ({len(wls)} wavelengths x {len(powers)} powers) at {bandwidth:g} nm bandwidth?\n\n"
+            "The SuperK filter will be changed (emission is not touched) and restored at the end. "
+            "Keep the meter where it is during the sweep.",
+            parent=self.win,
+        ):
+            return
+        self.ent_power.delete(0, tk.END)
+        self.var_meter_fill.set(True)
+        self._sweep = {"wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
+                       "i_wl": 0, "i_p": 0, "n": n, "done": 0, "skipped": [], "t0": time.monotonic()}
+        self._update_sweep_state()
+        self._sweep_next_wavelength()
+
+    def stop_sweep(self, why: str) -> None:
+        sw = self._sweep
+        self._sweep = None
+        if sw is not None:
+            extra = f"; no point at {', '.join(sw['skipped'])}" if sw["skipped"] else ""
+            self.lbl_sweep.config(text=f"Sweep {why}: {sw['done']} of {sw['n']} points{extra}.")
+            if self.superk is not None and self._superk_original is not None:
+                o = self._superk_original
+                self._superk_call(self.superk.set_filter(o.center_nm, o.bandwidth_nm, o.power_setpoint_mw),
+                                  self._show_superk_state, "restore")
+        self._update_sweep_state()
+
+    def _sweep_next_wavelength(self) -> None:
+        sw = self._sweep
+        if sw is None:
+            return
+        if sw["i_wl"] >= len(sw["wls"]):
+            self.stop_sweep("finished")
+            return
+        wl = sw["wls"][sw["i_wl"]]
+        sw["i_p"] = 0
+        self.lbl_sweep.config(text=f"{wl:g} nm: setting the SuperK filter...")
+        # Point qt3power (and so the meter) at the new wavelength.
+        self.ent_wl.delete(0, tk.END)
+        self.ent_wl.insert(0, f"{wl:g}")
+        self._set_wavelength()
+
+        def got_state(st) -> None:
+            self._show_superk_state(st)
+            if sw["frac"]:
+                if not st.est_max_mw:
+                    self.stop_sweep(f"stopped: the SuperK reports no max power at {wl:g} nm (use mW)")
+                    return
+                sw["targets"] = [f * st.est_max_mw for f in sw["powers"]]
+            else:
+                top = st.est_max_mw or float("inf")
+                sw["targets"] = [min(p, top) for p in sw["powers"]]
+            self._sweep_next_power()
+
+        self._superk_call(self.superk.set_filter(wl, sw["bw"], None), got_state, "set wavelength")
+
+    def _sweep_next_power(self) -> None:
+        sw = self._sweep
+        if sw is None:
+            return
+        if sw["i_p"] >= len(sw["targets"]):
+            sw["i_wl"] += 1
+            self._sweep_next_wavelength()
+            return
+        wl, p = sw["wls"][sw["i_wl"]], sw["targets"][sw["i_p"]]
+        self.lbl_sweep.config(text=f"{wl:g} nm, {p:.3g} mW: setting power...")
+
+        def set_done(st) -> None:
+            self._show_superk_state(st)
+            sw["t_change"] = time.monotonic()
+            sw["setpoint"] = st.power_setpoint_mw
+            self.meter.clear_history()
+            self.win.after(SWEEP_POLL_MS, self._sweep_wait)
+
+        self._superk_call(self.superk.set_filter(wl, sw["bw"], p), set_done, "set power")
+
+    def _sweep_wait(self) -> None:
+        """Wait for the filter motors, the meter wavelength, and a steady meter reading."""
+        sw = self._sweep
+        if sw is None or not self.win.winfo_exists():
+            return
+        wl = sw["wls"][sw["i_wl"]]
+        waited = time.monotonic() - sw["t_change"]
+        if not self._meter_connected():
+            self.stop_sweep("stopped: power meter disconnected")
+            return
+
+        def check(st) -> None:
+            if self._sweep is not sw:
+                return
+            m = self.meter.state
+            ok_wl = m.wavelength_nm is not None and abs(m.wavelength_nm - wl) <= METER_WL_TOLERANCE_NM
+            recent = self.meter.recent(SETTLE_WINDOW_S)
+            spread = None
+            if len(recent) >= 3 and sum(recent) > 0:
+                mean = sum(recent) / len(recent)
+                spread = (max(recent) - min(recent)) / mean
+            steady = (not st.moving and ok_wl and waited >= SETTLE_MIN_S and spread is not None
+                      and spread <= SETTLE_TOL)
+            if steady:
+                self._sweep_record()
+                return
+            if waited > SETTLE_TIMEOUT_S:
+                why = ("filter motors still moving" if st.moving else
+                       "meter not at this wavelength" if not ok_wl else
+                       f"meter still varying by {spread * 100:.1f}%" if spread is not None else "no meter readings")
+                if messagebox.askyesno(
+                    "Sweep", f"{wl:g} nm, {sw['targets'][sw['i_p']]:.3g} mW: not steady after "
+                    f"{SETTLE_TIMEOUT_S:g} s ({why}).\n\nYes: skip this point and go on. No: stop the sweep.",
+                    parent=self.win,
+                ):
+                    sw["skipped"].append(f"{wl:g} nm/{sw['targets'][sw['i_p']]:.3g} mW")
+                    sw["i_p"] += 1
+                    self._sweep_next_power()
+                else:
+                    self.stop_sweep("stopped")
+                return
+            status = "filter moving" if st.moving else ("meter wavelength" if not ok_wl else (
+                f"settling ({spread * 100:.1f}%)" if spread is not None else "settling"))
+            self.lbl_sweep.config(
+                text=f"{wl:g} nm, {sw['targets'][sw['i_p']]:.3g} mW: {status}, {waited:.0f} s   "
+                f"[{sw['done']}/{sw['n']}]")
+            self.win.after(SWEEP_POLL_MS, self._sweep_wait)
+
+        self._superk_call(self.superk.read_state(), check, "read")
+
+    def _sweep_record(self) -> None:
+        sw = self._sweep
+        det = self._detector()
+        before = len(det.points)
+        self.ent_power.delete(0, tk.END)
+        self.add_point()
+        if self._sweep is not sw:
+            return
+        if len(det.points) == before:
+            self.stop_sweep("stopped: the point was not added")
+            return
+        sw["done"] += 1
+        sw["i_p"] += 1
+        elapsed = time.monotonic() - sw["t0"]
+        left = elapsed / sw["done"] * (sw["n"] - sw["done"])
+        self.lbl_sweep.config(text=f"[{sw['done']}/{sw['n']}] {self.lbl_last.cget('text')}; about {left / 60:.0f} min left")
+        self._sweep_next_power()
+
     # ---- power meter ----
 
     def _meter_connected(self) -> bool:
@@ -1603,6 +1965,9 @@ class CalibrationWindow:
             self.lbl_meter_live.config(text="--")
             self.lbl_meter_peak.config(text="--")
             self._update_points_state()
+            if self._sweep is not None:
+                self.stop_sweep("stopped: power meter disconnected")
+            self._update_sweep_state()
             return
         resource = load_settings().get("pm100d_resource", "")
         if resource == "SIM":
@@ -1643,6 +2008,7 @@ class CalibrationWindow:
         self.lbl_meter_live.config(text="--" if s.power_mw is None else f"{s.power_mw:.4g} mW")
         self.lbl_meter_peak.config(text="--" if s.peak_mw is None else f"{s.peak_mw:.4g} mW")
         self._update_points_state()
+        self._update_sweep_state()
         self.win.after(METER_POLL_MS, self._poll_meter)
 
     def reset_meter_peak(self) -> None:
@@ -1665,6 +2031,10 @@ class CalibrationWindow:
         self.lbl_last.config(text=f"logged peak {s.peak_mw:.4g} mW" + (f" ({note})" if note else ""))
 
     def close(self) -> None:
+        if self._sweep is not None:
+            self.stop_sweep("stopped")
+        if self.superk is not None:
+            self._disconnect_superk(restore=False)  # stop_sweep already queued the restore
         if self.meter is not None:
             self.meter.close()
             self.meter = None

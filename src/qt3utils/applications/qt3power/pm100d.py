@@ -19,6 +19,7 @@ Nothing here zeroes the meter or changes anything else on it.
 PM100D objects are not thread-safe: use one from a single worker thread (MeterWorker).
 """
 
+import collections
 import queue
 import threading
 import time
@@ -112,6 +113,7 @@ class MeterWorker:
         self._requests: "queue.Queue[tuple]" = queue.Queue()
         self._lock = threading.Lock()
         self.state = MeterState()
+        self._history: "collections.deque[tuple]" = collections.deque(maxlen=200)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="pm100d", daemon=True)
         self._thread.start()
@@ -124,6 +126,16 @@ class MeterWorker:
     def reset_peak(self) -> None:
         with self._lock:
             self.state.peak_mw = None
+
+    def recent(self, window_s: float) -> List[float]:
+        """Readings from the last window_s seconds (taken after the meter's last wavelength change)."""
+        now = time.monotonic()
+        with self._lock:
+            return [p for t, p in self._history if now - t <= window_s]
+
+    def clear_history(self) -> None:
+        with self._lock:
+            self._history.clear()
 
     def start_capture(self) -> None:
         with self._lock:
@@ -164,6 +176,8 @@ class MeterWorker:
                         kind, arg = self._requests.get_nowait()
                         if kind == "wl":
                             self._set(wavelength_nm=meter.set_wavelength(arg))
+                            with self._lock:
+                                self._history.clear()  # readings before the change don't count for settling
                 except queue.Empty:
                     pass
                 try:
@@ -178,6 +192,7 @@ class MeterWorker:
                     s.peak_mw = p if s.peak_mw is None else max(s.peak_mw, p)
                     if s.capture is not None:
                         s.capture.append(p)
+                    self._history.append((time.monotonic(), p))
                     s.error = ""
                     s.updated = time.monotonic()
         finally:
