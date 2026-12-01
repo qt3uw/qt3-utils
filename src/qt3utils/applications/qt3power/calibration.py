@@ -138,6 +138,12 @@ class CalibrationPoint:
     gain_db: Optional[int] = None  # detector gain switch when measured (None = not recorded)
 
 
+_BAND_FACTOR_CACHE: Dict[tuple, float] = {}
+# scan_calibration_files: path -> ((mtime_ns, size), CalibrationFileInfo or None), so unchanged
+# files are not re-read on every refresh.
+_SCAN_CACHE: Dict[Path, tuple] = {}
+
+
 def _unity_transmission(_point: "CalibrationPoint") -> float:
     return 1.0
 
@@ -194,8 +200,17 @@ class DetectorCalibration:
         """Band-averaged default factor divided by the factor at the center (1.0 for zero width)."""
         if linewidth_nm <= 0:
             return 1.0
+        # Pure in these inputs; remembered because fits call it for every point.
+        key = (self.name, self.ref_factor_v_per_mw, self.ref_wavelength_nm, float(wavelength_nm), float(linewidth_nm))
+        hit = _BAND_FACTOR_CACHE.get(key)
+        if hit is not None:
+            return hit
         band = band_wavelengths(wavelength_nm, linewidth_nm)
-        return float(np.mean([self.default_factor(w) for w in band]) / self.default_factor(wavelength_nm))
+        value = float(np.mean([self.default_factor(w) for w in band]) / self.default_factor(wavelength_nm))
+        if len(_BAND_FACTOR_CACHE) > 50000:
+            _BAND_FACTOR_CACHE.clear()
+        _BAND_FACTOR_CACHE[key] = value
+        return value
 
     def fit_by_wavelength(self) -> List[Tuple[float, float, float, int]]:
         """
@@ -369,6 +384,17 @@ def scan_calibration_files(folders: List[Path]) -> List[CalibrationFileInfo]:
             continue
         for f in folder.glob("*.json"):
             try:
+                st = f.stat()
+                stamp = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+            cached = _SCAN_CACHE.get(f.resolve())
+            if cached is not None and cached[0] == stamp:
+                if cached[1] is not None:
+                    found[f.resolve()] = cached[1]
+                continue
+            _SCAN_CACHE[f.resolve()] = (stamp, None)
+            try:
                 data = _read_calibration_file(f)
                 try:
                     saved = datetime.datetime.fromisoformat(data["saved"])
@@ -381,6 +407,7 @@ def scan_calibration_files(folders: List[Path]) -> List[CalibrationFileInfo]:
                         optics[n] = calibration_optics(det)
                         gains[n] = calibration_gains(det)
                 found[f.resolve()] = CalibrationFileInfo(f, saved, optics, gains)
+                _SCAN_CACHE[f.resolve()] = (stamp, found[f.resolve()])
             except Exception:
                 continue  # unreadable or not a calibration: ignore
     return sorted(found.values(), key=lambda i: i.saved, reverse=True)

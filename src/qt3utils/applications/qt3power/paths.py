@@ -6,15 +6,7 @@ optics before the objective, so
     power_at_objective = power_seen_by_detector_calibration * T_path(wavelength)
 
 A path is a set of "slots" (e.g. the swappable dichroic). Each slot holds one
-optic, or "None". "fixed" optics (e.g. the beamsplitter before the objective)
-are always in the path; they are not chosen in the GUI and not part of the
-optics label in calibration files.
-
-Each detector reads the reflection R_s off its own beam sampler, and the main
-beam continues with the sampler's transmission T_s. The default 7.0 V/mW factor
-is anchored at the detector's reference wavelength, so the sampler enters as
-    (T_s / R_s)(wavelength) / (T_s / R_s)(reference wavelength)
-which is 1 at the reference wavelength and carries only the sampler's shape. Each detector's beam either reflects off or transmits through
+optic, or "None". Each detector's beam either reflects off or transmits through
 the optic in each slot. T_path is the product over slots of the optic's
 reflectance or transmission (as a fraction) at that wavelength.
 
@@ -36,36 +28,23 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
-from qt3utils.applications.qt3power.calibration import DEFAULT_REF_WAVELENGTH_NM, band_wavelengths, optics_label
+from qt3utils.applications.qt3power.calibration import band_wavelengths, optics_label
 
 OPTICS_DIR = Path(__file__).parent / "optics"
 PATH_CONFIG_PATH = Path.home() / ".qt3utils" / "qt3power_paths.json"
 NO_OPTIC = "None"
 POLARIZATIONS = ("unpolarized", "p", "s")
 
-_MIRRORS = {"Mirror 1": "reflect", "Mirror 2": "reflect", "Mirror 3": "reflect"}
-
 DEFAULT_PATH_CONFIG: dict = {
     # Slot name -> optics that can be installed there, and the default.
     "slots": {
         "Dichroic": {"options": [NO_OPTIC, "DMLP950", "DMLP1180"], "default": "DMLP950"},
     },
-    # Slot name -> optic that is always installed.
-    "fixed": {
-        "Beamsplitter": "BSW12",  # after the dichroic, before the objective
-        # Three protected silver mirrors between the beamsplitter and the objective.
-        "Mirror 1": "ProtectedSilver",
-        "Mirror 2": "ProtectedSilver",
-        "Mirror 3": "ProtectedSilver",
-    },
     # Per detector: how its beam interacts with each slot ("reflect" or "transmit"),
-    # the polarization used to pick the optic curve, and the beam sampler that
-    # picks off light for the photodiode.
+    # and the polarization used to pick the optic curve.
     "detectors": {
-        "PDA100A2": {"modes": {"Dichroic": "reflect", "Beamsplitter": "reflect", **_MIRRORS}, "polarization": "unpolarized",
-                     "sampler": "BSF10-A"},
-        "PDA50B2": {"modes": {"Dichroic": "transmit", "Beamsplitter": "reflect", **_MIRRORS}, "polarization": "unpolarized",
-                    "sampler": "BSF10-C"},
+        "PDA100A2": {"modes": {"Dichroic": "reflect"}, "polarization": "unpolarized"},
+        "PDA50B2": {"modes": {"Dichroic": "transmit"}, "polarization": "unpolarized"},
     },
 }
 
@@ -130,27 +109,8 @@ class PathModel:
             if slot in self.slots and optic in self.slots[slot]["options"]:
                 self.installed[slot] = optic
 
-    def _optic_in(self, slot: str, installed: Dict[str, str]) -> str:
-        if slot in self.slots:
-            return installed.get(slot, NO_OPTIC)
-        return self.config.get("fixed", {}).get(slot, NO_OPTIC)
-
     def _detector_spec(self, detector: str) -> dict:
         return self.config["detectors"].get(detector, {"modes": {}, "polarization": "unpolarized"})
-
-    def sampler_factor(self, detector: str, wavelength_nm: float) -> float:
-        """(T/R) of the detector's beam sampler, relative to its value at the reference wavelength."""
-        spec = self._detector_spec(detector)
-        optic = spec.get("sampler", NO_OPTIC)
-        if optic == NO_OPTIC:
-            return 1.0
-        pol = spec.get("polarization", "unpolarized")
-        ref = DEFAULT_REF_WAVELENGTH_NM.get(detector, 1550.0)
-
-        def ratio(wl: float) -> float:
-            return optic_fraction(optic, "transmit", pol, wl) / optic_fraction(optic, "reflect", pol, wl)
-
-        return ratio(wavelength_nm) / ratio(ref)
 
     def transmission(
         self,
@@ -164,15 +124,29 @@ class PathModel:
         installed defaults to the current slot choices.
         """
         installed = self.installed if installed is None else installed
+        # Pure in its inputs, and the calibration fits ask for the same points over and over
+        # (hundreds of points per refresh after a sweep), so remember the answers.
+        key = (detector, float(wavelength_nm), tuple(sorted(installed.items())), float(linewidth_nm))
+        cache = self.__dict__.setdefault("_transmission_cache", {})
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        if len(cache) > 50000:
+            cache.clear()
+        cache[key] = value = self._transmission(detector, wavelength_nm, installed, linewidth_nm)
+        return value
+
+    def _transmission(self, detector: str, wavelength_nm: float, installed: Dict[str, str],
+                      linewidth_nm: float) -> float:
         spec = self._detector_spec(detector)
         pol = spec.get("polarization", "unpolarized")
         totals = []
         for wl in band_wavelengths(wavelength_nm, linewidth_nm):
             t = 1.0
             for slot, mode in spec.get("modes", {}).items():
-                optic = self._optic_in(slot, installed)
+                optic = installed.get(slot, NO_OPTIC)
                 t *= optic_fraction(optic, mode, pol, wl)
-            totals.append(t * self.sampler_factor(detector, wl))
+            totals.append(t)
         return float(np.mean(totals))
 
     def describe(
@@ -188,18 +162,12 @@ class PathModel:
         pol = spec.get("polarization", "unpolarized")
         lines = []
         for slot, mode in spec.get("modes", {}).items():
-            optic = self._optic_in(slot, installed)
+            optic = installed.get(slot, NO_OPTIC)
             if optic == NO_OPTIC:
                 lines.append(f"{slot}: none")
                 continue
             frac = float(np.mean([optic_fraction(optic, mode, pol, w) for w in band_wavelengths(wavelength_nm, linewidth_nm)]))
             lines.append(f"{slot}: {optic} {mode} ({pol}) {frac * 100:.1f}%")
-        sampler = spec.get("sampler", NO_OPTIC)
-        if sampler != NO_OPTIC:
-            band = band_wavelengths(wavelength_nm, linewidth_nm)
-            factor = float(np.mean([self.sampler_factor(detector, w) for w in band]))
-            ref = DEFAULT_REF_WAVELENGTH_NM.get(detector, 1550.0)
-            lines.append(f"Sampler: {sampler} T/R vs {ref:g} nm x{factor:.3f}")
         return lines
 
     def label(self, installed: Optional[Dict[str, str]] = None) -> str:
