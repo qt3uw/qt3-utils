@@ -251,6 +251,14 @@ class SuperKFilterControl:
                 f"SuperK read back {state.center_nm:g} nm / {state.bandwidth_nm:g} nm after setting "
                 f"{center_nm:g} / {bandwidth_nm:g}. Check the register map."
             )
+        # The SuperK silently ignores a power setpoint outside its allowed range (0 mW, for one,
+        # leaves the old setpoint in place), so check it took rather than record the wrong power.
+        if power_mw is not None and (state.power_setpoint_mw is None or
+                                     abs(state.power_setpoint_mw - power_mw) > max(1e-5, 0.001 * power_mw)):
+            raise RuntimeError(
+                f"The SuperK kept {state.power_setpoint_mw} mW after being set to {power_mw:.6g} mW "
+                "(outside its allowed range?)."
+            )
         return state
 
 
