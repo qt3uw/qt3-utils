@@ -42,6 +42,7 @@ from qt3utils.applications.qt3power.superk import (
     DEFAULT_CONNECTION as SUPERK_DEFAULT_CONNECTION,
     read_superk_settings,
 )
+from qt3utils.applications.qt3power.pm100d import MeterWorker, PM100D, SimulatedPM100D
 from qt3utils.applications.qt3power.paths import (
     DEFAULT_PATH_CONFIG,
     PATH_CONFIG_PATH,
@@ -60,6 +61,12 @@ DEFAULT_BURST_SAMPLES = 5000
 DEFAULT_BURST_RATE_HZ = 99991.0
 # Bursts averaged by Read DAQ in the Calibrate window.
 CALIBRATION_READ_BURSTS = 10
+
+# Thorlabs PM100D reference meter (USB) in the Calibrate window.
+METER_POLL_MS = 200
+# The meter counts as set to the laser wavelength when its readback is this close.
+METER_WL_TOLERANCE_NM = 0.5
+METER_LOG_PATH = Path.home() / ".qt3utils" / "qt3power_meter_log.csv"
 
 # Laser read by each detector; its "Read ..." button fills that detector's boxes.
 SUPERK_DETECTOR = "PDA100A2"  # NKT SuperK CHROMATUNE
@@ -1206,7 +1213,7 @@ class CalibrationWindow:
         self.gain_box: Optional[ttk.Combobox] = None
 
         frm = check_row(4, "dark")
-        tk.Label(frm, text="Beam blocked, meter zeroed:").pack(side="left")
+        tk.Label(frm, text="Laser off, room lights as during use (not the sensor covered):").pack(side="left")
         tk.Button(frm, text="Measure Dark", command=self.measure_dark).pack(side="left", padx=4)
         self.lbl_dark = tk.Label(frm, text="not measured")
         self.lbl_dark.pack(side="left", padx=4)
@@ -1237,9 +1244,43 @@ class CalibrationWindow:
         self.var_meter_wl = tk.BooleanVar(value=False)
         self.var_meter_wl.trace_add("write", lambda *_a: self._update_points_state())
         self._meter_wl: Optional[float] = None
-        tk.Checkbutton(
+        self.chk_meter_wl = tk.Checkbutton(
             wl_row, text="Power meter is set to this wavelength", variable=self.var_meter_wl
-        ).pack(side="left", padx=10)
+        )
+        self.chk_meter_wl.pack(side="left", padx=10)
+
+        # Reference power meter over USB (optional). When connected it follows the wavelength,
+        # fills the power in Read DAQ + Add, and keeps a peak for hand-held readings.
+        self.meter: Optional[MeterWorker] = None
+        meter_row = tk.Frame(self.points_frame)
+        meter_row.pack(fill="x", padx=4, pady=(4, 0))
+        tk.Label(meter_row, text="Power meter (PM100D, USB):").pack(side="left")
+        self.btn_meter = tk.Button(meter_row, text="Connect", command=self.toggle_meter)
+        self.btn_meter.pack(side="left", padx=4)
+        self.lbl_meter_status = tk.Label(meter_row, text="not connected", fg="#555555")
+        self.lbl_meter_status.pack(side="left", padx=4)
+
+        live_row = tk.Frame(self.points_frame)
+        live_row.pack(fill="x", padx=4, pady=(2, 0))
+        tk.Label(live_row, text="Meter:").pack(side="left")
+        self.lbl_meter_live = tk.Label(live_row, text="--", font=("Arial", 14, "bold"), width=12, anchor="w")
+        self.lbl_meter_live.pack(side="left")
+        tk.Label(live_row, text="Peak:").pack(side="left", padx=(8, 0))
+        self.lbl_meter_peak = tk.Label(live_row, text="--", font=("Arial", 14, "bold"), fg="#aa4400",
+                                       width=12, anchor="w")
+        self.lbl_meter_peak.pack(side="left")
+        tk.Button(live_row, text="Reset Peak", command=self.reset_meter_peak).pack(side="left", padx=4)
+        tk.Label(live_row, text="Note:").pack(side="left", padx=(12, 0))
+        self.ent_meter_note = tk.Entry(live_row, width=22)
+        self.ent_meter_note.pack(side="left", padx=2)
+        tk.Button(live_row, text="Log Peak", command=self.log_meter_peak).pack(side="left", padx=4)
+        _attach_tooltip(
+            live_row,
+            "Peak keeps the highest reading since Reset Peak: reset, sweep the hand-held sensor through "
+            f"the beam, then Log Peak. Log Peak appends the time, wavelength, live and peak readings and "
+            f"the note to {METER_LOG_PATH}.",
+        )
+        self.var_meter_fill = tk.BooleanVar(value=True)
 
         add = tk.Frame(self.points_frame)
         add.pack(fill="x", padx=4, pady=4)
@@ -1249,6 +1290,10 @@ class CalibrationWindow:
         self.ent_power.bind("<Return>", lambda _e: self.add_point())
         self.btn_add = tk.Button(add, text="Read DAQ + Add", command=self.add_point, bg="#ccffcc")
         self.btn_add.pack(side="left", padx=4)
+        self.chk_meter_fill = tk.Checkbutton(
+            add, text="Power from meter (when the box is empty)", variable=self.var_meter_fill
+        )
+        self.chk_meter_fill.pack(side="left", padx=4)
         self.btn_delete = tk.Button(add, text="Delete Selected", command=self.delete_selected)
         self.btn_delete.pack(side="left", padx=4)
         self.lbl_last = tk.Label(add, text="", fg="#555555")
@@ -1368,7 +1413,9 @@ class CalibrationWindow:
             hint = "Set the wavelength, set the power meter to it, then tick the box."
         else:
             hint = ("Change only the laser power (3-5 levels) at this wavelength, then change the wavelength "
-                    "and repeat.\nType the meter reading, then Read DAQ + Add.")
+                    "and repeat.\n" + (
+                        "Press Read DAQ + Add: the meter is read during the DAQ reading (or type a power to use instead)."
+                        if self._meter_fills() else "Type the meter reading, then Read DAQ + Add."))
         self.lbl_points_hint.config(text=hint)
 
     # ---- points ----
@@ -1377,13 +1424,17 @@ class CalibrationWindow:
         if str(self.btn_add.cget("state")) == "disabled":
             return
         name = self._name()
-        try:
-            power = float(self.ent_power.get())
-            if power <= 0:
-                raise ValueError("power must be > 0")
-        except ValueError as e:
-            messagebox.showerror("Add Point", f"Check the power at the objective: {e}", parent=self.win)
-            return
+        typed = self.ent_power.get().strip()
+        use_meter = not typed and self._meter_fills()
+        power = 0.0
+        if not use_meter:
+            try:
+                power = float(typed)
+                if power <= 0:
+                    raise ValueError("power must be > 0")
+            except ValueError as e:
+                messagebox.showerror("Add Point", f"Check the power at the objective: {e}", parent=self.win)
+                return
         gain = self.app.gain_db(name)
         if gain is None:
             messagebox.showerror("Add Point", f"Set the {name} gain first.", parent=self.win)
@@ -1422,7 +1473,33 @@ class CalibrationWindow:
             if answer:
                 self.app._apply_loaded_calibration(name, DetectorCalibration(name), None)
                 det = self._detector()
+        if use_meter:
+            self.meter.start_capture()
         voltage = self._read_voltage("Add Point")
+        if use_meter:
+            readings = self.meter.stop_capture()
+            if voltage is None:
+                return
+            if not readings and self.meter.state.power_mw is not None:
+                readings = [self.meter.state.power_mw]
+            if not readings:
+                messagebox.showerror("Add Point", "No power meter reading arrived. Type the power instead.",
+                                     parent=self.win)
+                return
+            power = sum(readings) / len(readings)
+            if power <= 0:
+                messagebox.showerror("Add Point", f"The meter read {power:.4g} mW. Is the beam on the sensor?",
+                                     parent=self.win)
+                return
+            spread = (max(readings) - min(readings)) / power if len(readings) > 1 else 0.0
+            if spread > 0.05:
+                if not messagebox.askyesno(
+                    "Add Point",
+                    f"The meter varied by {spread * 100:.0f}% during the reading "
+                    f"({min(readings):.4g} to {max(readings):.4g} mW). Add the average ({power:.4g} mW) anyway?",
+                    parent=self.win,
+                ):
+                    return
         if voltage is None:
             return
         # The dark reading becomes a 0 mW point at each new wavelength, so each fit has an offset.
@@ -1430,7 +1507,8 @@ class CalibrationWindow:
             det.points.append(CalibrationPoint(wl, 0.0, self.dark_v[name], path, linewidth, gain))
         det.points.append(CalibrationPoint(wl, power, voltage, path, linewidth, gain))
         self.app.calibration_dirty[name] = True
-        self.lbl_last.config(text=f"added {power:g} mW -> {voltage:.5f} V")
+        self.lbl_last.config(
+            text=f"added {power:.5g} mW{' (meter)' if use_meter else ''} -> {voltage:.5f} V")
         self.ent_power.delete(0, tk.END)
         self.refresh()
 
@@ -1463,6 +1541,8 @@ class CalibrationWindow:
         if self._meter_wl != self.app.wavelengths[name]:
             self._meter_wl = self.app.wavelengths[name]
             self.var_meter_wl.set(False)
+            if self._meter_connected():
+                self.meter.set_wavelength(self._meter_wl)
         if self.win.focus_get() is not self.ent_wl:
             self.ent_wl.delete(0, tk.END)
             self.ent_wl.insert(0, f"{self.app.wavelengths[name]:g}")
@@ -1506,7 +1586,88 @@ class CalibrationWindow:
         self._update_points_state()
         self.app._refresh_conversion_display()
 
+    # ---- power meter ----
+
+    def _meter_connected(self) -> bool:
+        return self.meter is not None and self.meter.state.connected
+
+    def _meter_fills(self) -> bool:
+        return self._meter_connected() and self.var_meter_fill.get()
+
+    def toggle_meter(self) -> None:
+        if self.meter is not None:
+            self.meter.close()
+            self.meter = None
+            self.btn_meter.config(text="Connect")
+            self.lbl_meter_status.config(text="not connected", fg="#555555")
+            self.lbl_meter_live.config(text="--")
+            self.lbl_meter_peak.config(text="--")
+            self._update_points_state()
+            return
+        resource = load_settings().get("pm100d_resource", "")
+        if resource == "SIM":
+            factory = SimulatedPM100D
+        else:
+            factory = lambda: PM100D(resource or None)  # noqa: E731
+        self.meter = MeterWorker(factory)
+        self.btn_meter.config(text="Disconnect")
+        self.lbl_meter_status.config(text="connecting...", fg="#555555")
+        self._meter_wl = None  # so refresh() sends the wavelength once connected
+        self.win.after(METER_POLL_MS, self._poll_meter)
+
+    def _poll_meter(self) -> None:
+        if self.meter is None or not self.win.winfo_exists():
+            return
+        s = self.meter.state
+        if not s.connected:
+            if s.error:
+                self.lbl_meter_status.config(text=f"error: {s.error}", fg="red")
+                self.meter = None
+                self.btn_meter.config(text="Connect")
+                self._update_points_state()
+                return
+            self.win.after(METER_POLL_MS, self._poll_meter)
+            return
+        if self._meter_wl is None:
+            self.refresh()  # sends the current wavelength to the meter
+        wl_ok = s.wavelength_nm is not None and abs(s.wavelength_nm - self.app.wavelengths[self._name()]) \
+            <= METER_WL_TOLERANCE_NM
+        if wl_ok and not self.var_meter_wl.get():
+            self.var_meter_wl.set(True)
+        status = f"{s.idn.split(',')[1] if ',' in s.idn else s.idn}, set to " + (
+            f"{s.wavelength_nm:g} nm" if s.wavelength_nm is not None else "? nm")
+        if s.error:
+            self.lbl_meter_status.config(text=f"{status}; {s.error}", fg="red")
+        else:
+            self.lbl_meter_status.config(text=status, fg="#006600" if wl_ok else "#aa6600")
+        self.lbl_meter_live.config(text="--" if s.power_mw is None else f"{s.power_mw:.4g} mW")
+        self.lbl_meter_peak.config(text="--" if s.peak_mw is None else f"{s.peak_mw:.4g} mW")
+        self._update_points_state()
+        self.win.after(METER_POLL_MS, self._poll_meter)
+
+    def reset_meter_peak(self) -> None:
+        if self.meter is not None:
+            self.meter.reset_peak()
+        self.lbl_meter_peak.config(text="--")
+
+    def log_meter_peak(self) -> None:
+        if not self._meter_connected():
+            messagebox.showerror("Log Peak", "Connect the power meter first.", parent=self.win)
+            return
+        s = self.meter.state
+        new = not METER_LOG_PATH.exists()
+        METER_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        note = self.ent_meter_note.get().replace(",", ";")
+        with open(METER_LOG_PATH, "a") as f:
+            if new:
+                f.write("time,meter_wavelength_nm,live_mw,peak_mw,note\n")
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')},{s.wavelength_nm},{s.power_mw},{s.peak_mw},{note}\n")
+        self.lbl_last.config(text=f"logged peak {s.peak_mw:.4g} mW" + (f" ({note})" if note else ""))
+
     def close(self) -> None:
+        if self.meter is not None:
+            self.meter.close()
+            self.meter = None
         self.app.calibration_window = None
         self.win.destroy()
 
