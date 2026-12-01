@@ -1,5 +1,7 @@
 import tkinter as tk
 from tkinter import messagebox, filedialog, ttk
+import collections
+import csv
 import threading
 import time
 from dataclasses import dataclass
@@ -90,6 +92,77 @@ XY_MIN_STEP_UM = 10.0
 XY_SETTLE_S = 0.4  # after each move, before averaging
 XY_AVERAGE_S = 0.6  # meter readings averaged per position
 XY_IMPROVE = 0.003  # a step must raise the reading by this fraction to count
+
+# Timing log of each automatic sweep (one CSV per sweep), to see where the time goes.
+SWEEP_LOG_DIR = Path.home() / ".qt3utils" / "qt3power_sweep_logs"
+# Optional overrides in qt3power_settings.json, for trying shorter waits without a code change.
+TIMING_SETTINGS = {
+    "sweep_settle_min_s": SETTLE_MIN_S,
+    "sweep_settle_window_s": SETTLE_WINDOW_S,
+    "xy_settle_s": XY_SETTLE_S,
+    "xy_average_s": XY_AVERAGE_S,
+}
+
+
+def timing_settings() -> Dict[str, float]:
+    """The sweep and Optimize XY waits: the defaults above, overridden by qt3power_settings.json."""
+    saved = load_settings()
+    out = {}
+    for key, default in TIMING_SETTINGS.items():
+        try:
+            v = float(saved.get(key, default))
+            out[key] = v if v > 0 else default
+        except (TypeError, ValueError):
+            out[key] = default
+    return out
+
+
+class SweepLog:
+    """One CSV row per sweep event with its duration, plus totals per event at the end.
+
+    Columns: t_s (since the sweep started), wavelength_nm, target_mw, event, dt_s, detail.
+    Events counted in the totals don't overlap, so the totals add up to the sweep time:
+    set_wavelength, set_max_power, xy_pre_wait, optimize_xy, set_power, settle, record.
+    xy_reading and settle_check rows break those down and are not totaled.
+    """
+
+    TOTALED = ("set_wavelength", "set_max_power", "xy_pre_wait", "optimize_xy", "set_power", "settle", "record")
+
+    def __init__(self) -> None:
+        SWEEP_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self.path = SWEEP_LOG_DIR / f"qt3power_sweep_{time.strftime('%Y%m%d-%H%M%S')}.csv"
+        self._f = open(self.path, "w", encoding="utf-8", newline="")
+        self._w = csv.writer(self._f)
+        self._w.writerow(("t_s", "wavelength_nm", "target_mw", "event", "dt_s", "detail"))
+        self.t0 = time.monotonic()
+        self.totals: Dict[str, float] = collections.defaultdict(float)
+        self.counts: Dict[str, int] = collections.Counter()
+
+    def event(self, event: str, wl=None, target=None, dt=None, detail: str = "") -> None:
+        if self._f is None:
+            return
+        if dt is not None and event in self.TOTALED:
+            self.totals[event] += dt
+            self.counts[event] += 1
+        self._w.writerow((f"{time.monotonic() - self.t0:.3f}", "" if wl is None else f"{wl:g}",
+                          "" if target is None else f"{target:.4g}", event,
+                          "" if dt is None else f"{dt:.3f}", detail))
+        self._f.flush()
+
+    def close(self, why: str) -> str:
+        """Write the totals and close; returns a one-line summary of the biggest time users."""
+        if self._f is None:
+            return ""
+        total = time.monotonic() - self.t0
+        self.event("end", dt=total, detail=why)
+        parts = []
+        for ev, sec in sorted(self.totals.items(), key=lambda kv: -kv[1]):
+            n = self.counts[ev]
+            self.event(f"total_{ev}", dt=sec, detail=f"{n} times, mean {sec / n:.2f} s, {100 * sec / total:.0f}% of the sweep")
+            parts.append(f"{ev} {100 * sec / total:.0f}%")
+        self._f.close()
+        self._f = None
+        return f"{total / 60:.1f} min: " + ", ".join(parts[:4])
 
 # Measure Dark with the meter connected: wait until the meter has stopped falling (two 2 s
 # averages agree within 1% or 0.5 uW), at most METER_DARK_TIMEOUT_S, and warn above
@@ -1798,6 +1871,7 @@ class CalibrationWindow:
         self.superk: Optional[SuperKFilterControl] = None
         self._superk_original = None  # filter settings at connect, restored afterward
         self._sweep: Optional[dict] = None
+        self._sweep_log: Optional[SweepLog] = None
         frm = tk.LabelFrame(self.win, text="3. Automatic sweep (SuperK + power meter)", font=("Arial", 10, "bold"))
         frm.pack(fill="x", padx=10, pady=4)
 
@@ -1983,8 +2057,19 @@ class CalibrationWindow:
             return
         self.ent_power.delete(0, tk.END)
         self.var_meter_fill.set(True)
+        timing = timing_settings()
         self._sweep = {"xy": self.var_sweep_xy.get(), "tol": settle_tol, "wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
-                       "i_wl": 0, "i_p": 0, "n": n, "done": 0, "skipped": [], "t0": time.monotonic()}
+                       "i_wl": 0, "i_p": 0, "n": n, "done": 0, "skipped": [], "t0": time.monotonic(),
+                       "min_s": timing["sweep_settle_min_s"], "window_s": timing["sweep_settle_window_s"]}
+        self._sweep_log = None
+        try:
+            self._sweep_log = SweepLog()
+            self._sweep_log.event(
+                "start", detail=f"{len(wls)} wavelengths x {len(powers)} powers, bandwidth {bandwidth:g} nm, "
+                f"settle within {settle_tol * 100:g}%, optimize XY {self.var_sweep_xy.get()}, "
+                + ", ".join(f"{k} {v:g}" for k, v in timing.items()))
+        except OSError as e:
+            self.lbl_sweep.config(text=f"(no timing log: {e})")
         self._update_sweep_state()
         self._sweep_next_wavelength()
 
@@ -1996,12 +2081,30 @@ class CalibrationWindow:
             self._xy_finish("stopped", go_best=True)
         if sw is not None:
             extra = f"; no point at {', '.join(sw['skipped'])}" if sw["skipped"] else ""
-            self.lbl_sweep.config(text=f"Sweep {why}: {sw['done']} of {sw['n']} points{extra}.")
+            log, self._sweep_log = self._sweep_log, None
+            summary = ""
+            if log is not None:
+                try:
+                    summary = f"\nTiming {log.close(why)}. Log: {log.path}"
+                except OSError:
+                    pass
+            self.lbl_sweep.config(text=f"Sweep {why}: {sw['done']} of {sw['n']} points{extra}.{summary}")
             if self.superk is not None and self._superk_original is not None:
                 o = self._superk_original
                 self._superk_call(self.superk.set_filter(o.center_nm, o.bandwidth_nm, o.power_setpoint_mw),
                                   self._show_superk_state, "restore")
         self._update_sweep_state()
+
+    def _log(self, event: str, dt=None, detail: str = "", target=None) -> None:
+        """Add a row to the running sweep's timing log (if any), at the current wavelength."""
+        log, sw = getattr(self, "_sweep_log", None), self._sweep
+        if log is None or sw is None:
+            return
+        wl = sw["wls"][sw["i_wl"]] if sw["i_wl"] < len(sw["wls"]) else None
+        try:
+            log.event(event, wl, target, dt, detail)
+        except OSError:
+            pass
 
     def _sweep_next_wavelength(self) -> None:
         sw = self._sweep
@@ -2018,8 +2121,12 @@ class CalibrationWindow:
         self.ent_wl.insert(0, f"{wl:g}")
         self._set_wavelength()
 
+        t_set = time.monotonic()
+
         def got_state(st) -> None:
             self._show_superk_state(st)
+            self._log("set_wavelength", time.monotonic() - t_set,
+                      f"est max {st.est_max_mw} mW, motors moving {st.moving}")
             if sw["frac"]:
                 if not st.est_max_mw:
                     self.stop_sweep(f"stopped: the SuperK reports no max power at {wl:g} nm (use mW)")
@@ -2032,11 +2139,22 @@ class CalibrationWindow:
                 self._sweep_next_power()
                 return
             # Center the meter at the strongest setting, then go through the powers.
+            t_max = time.monotonic()
+
             def at_max(st2) -> None:
                 self._show_superk_state(st2)
+                self._log("set_max_power", time.monotonic() - t_max, f"motors moving {st2.moving}",
+                          target=max(sw["targets"]))
                 self.lbl_sweep.config(text=f"{wl:g} nm: optimizing XY...")
-                self.win.after(int(1000 * SETTLE_MIN_S), lambda: self.start_xy_optimize(
-                    on_done=lambda ok: self._sweep_next_power() if ok else self.stop_sweep("stopped: Optimize XY")))
+                t_wait = time.monotonic()
+
+                def go() -> None:
+                    if self._sweep is not sw:
+                        return
+                    self._log("xy_pre_wait", time.monotonic() - t_wait, "fixed wait (settle minimum)")
+                    self.start_xy_optimize(
+                        on_done=lambda ok: self._sweep_next_power() if ok else self.stop_sweep("stopped: Optimize XY"))
+                self.win.after(int(1000 * sw["min_s"]), go)
             self._superk_call(self.superk.set_filter(wl, sw["bw"], max(sw["targets"])), at_max, "set power")
 
         self._superk_call(self.superk.set_filter(wl, sw["bw"], None), got_state, "set wavelength")
@@ -2051,10 +2169,15 @@ class CalibrationWindow:
             return
         wl, p = sw["wls"][sw["i_wl"]], sw["targets"][sw["i_p"]]
         self.lbl_sweep.config(text=f"{wl:g} nm, {p:.3g} mW: setting power...")
+        t_set = time.monotonic()
 
         def set_done(st) -> None:
             self._show_superk_state(st)
+            self._log("set_power", time.monotonic() - t_set, f"setpoint {st.power_setpoint_mw} mW", target=p)
             sw["t_change"] = time.monotonic()
+            # When each settle condition was first met (s after the change), for the log.
+            sw["t_motors"] = sw["t_meter_wl"] = sw["t_first_check"] = None
+            sw["checks_over"] = 0
             sw["setpoint"] = st.power_setpoint_mw
             self.meter.clear_history()
             self.win.after(SWEEP_POLL_MS, self._sweep_wait)
@@ -2072,22 +2195,43 @@ class CalibrationWindow:
             self.stop_sweep("stopped: power meter disconnected")
             return
 
+        t_read = time.monotonic()
+
         def check(st) -> None:
             if self._sweep is not sw:
                 return
+            read_s = time.monotonic() - t_read
             m = self.meter.state
             ok_wl = m.wavelength_nm is not None and abs(m.wavelength_nm - wl) <= METER_WL_TOLERANCE_NM
-            both = self.meter.recent(2 * SETTLE_WINDOW_S)
-            last = self.meter.recent(SETTLE_WINDOW_S)
+            both = self.meter.recent(2 * sw["window_s"])
+            last = self.meter.recent(sw["window_s"])
             prev = both[: len(both) - len(last)]
             spread = None  # drift between the two window averages, as a fraction
             if len(prev) >= 3 and len(last) >= 3:
                 m_prev, m_last = sum(prev) / len(prev), sum(last) / len(last)
                 if m_last > 0:
                     spread = abs(m_last - m_prev) / m_last
-            steady = (not st.moving and ok_wl and waited >= SETTLE_MIN_S and spread is not None
+            steady = (not st.moving and ok_wl and waited >= sw["min_s"] and spread is not None
                       and spread <= sw["tol"])
+            if sw["t_motors"] is None and not st.moving:
+                sw["t_motors"] = waited
+            if sw["t_meter_wl"] is None and ok_wl:
+                sw["t_meter_wl"] = waited
+            can_check = not st.moving and ok_wl and waited >= sw["min_s"] and spread is not None
+            if can_check and sw["t_first_check"] is None:
+                sw["t_first_check"] = waited
+            if can_check and not steady:
+                sw["checks_over"] += 1
+            target = sw["targets"][sw["i_p"]]
+            self._log("settle_check", round(waited, 3), f"moving {st.moving}, meter wl ok {ok_wl}, drift "
+                      + ("n/a" if spread is None else f"{spread * 100:.2f}%")
+                      + f", readings {len(last)}, SuperK read {read_s:.2f} s", target=target)
             if steady:
+                def fmt(v):
+                    return "n/a" if v is None else f"{v:.1f} s"
+                self._log("settle", waited, f"motors stopped {fmt(sw['t_motors'])}, meter wl {fmt(sw['t_meter_wl'])}, "
+                          f"first possible check {fmt(sw['t_first_check'])}, checks over tolerance "
+                          f"{sw['checks_over']}, final drift {spread * 100:.2f}%, readings {len(last)}", target=target)
                 self._sweep_record(last)
                 return
             if waited > SETTLE_TIMEOUT_S:
@@ -2099,6 +2243,7 @@ class CalibrationWindow:
                     f"{SETTLE_TIMEOUT_S:g} s ({why}).\n\nYes: skip this point and go on. No: stop the sweep.",
                     parent=self.win,
                 ):
+                    self._log("settle", waited, f"TIMEOUT ({why}), point skipped", target=sw["targets"][sw["i_p"]])
                     sw["skipped"].append(f"{wl:g} nm/{sw['targets'][sw['i_p']]:.3g} mW")
                     sw["i_p"] += 1
                     self._sweep_next_power()
@@ -2119,7 +2264,11 @@ class CalibrationWindow:
         det = self._detector()
         before = len(det.points)
         self.ent_power.delete(0, tk.END)
+        t_add = time.monotonic()
+        target = sw["targets"][sw["i_p"]]
         self.add_point(extra_meter_readings=settled_readings, quiet=True)
+        self._log("record", time.monotonic() - t_add, f"DAQ read + add ({CALIBRATION_READ_BURSTS} bursts)",
+                  target=target)
         if self._sweep is not sw:
             return
         if len(det.points) == before:
@@ -2155,7 +2304,10 @@ class CalibrationWindow:
             update_settings({"xy_range_um": rng})
         except OSError:
             pass
-        self._xy_run = {"range": rng, "on_done": on_done, "gen": None, "n": 0, "start": None, "best": None}
+        timing = timing_settings()
+        self._xy_run = {"range": rng, "on_done": on_done, "gen": None, "n": 0, "start": None, "best": None,
+                        "t0": time.monotonic(), "move_s": 0.0, "settle_s": timing["xy_settle_s"],
+                        "average_s": timing["xy_average_s"]}
         self.btn_xy.config(state="disabled")
         self.btn_xy_stop.config(state="normal")
         if self.xy is None:
@@ -2202,11 +2354,15 @@ class CalibrationWindow:
         if run is None:
             return
 
+        t_move = time.monotonic()
+
         def arrived(_pos=None) -> None:
             if self._xy_run is not run:
                 return
             run["t_arrive"] = time.monotonic()
-            self.win.after(int(1000 * (XY_SETTLE_S + XY_AVERAGE_S)), lambda: self._xy_read(target))
+            run["last_move_s"] = run["t_arrive"] - t_move if moved else 0.0
+            run["move_s"] += run["last_move_s"]
+            self.win.after(int(1000 * (run["settle_s"] + run["average_s"])), lambda: self._xy_read(target))
 
         if moved:
             self._xy_future(self.xy.move_to(*target), arrived, "move")
@@ -2217,12 +2373,16 @@ class CalibrationWindow:
         run = self._xy_run
         if run is None:
             return
-        readings = self.meter.recent(XY_AVERAGE_S) if self._meter_connected() else []
+        readings = self.meter.recent(run["average_s"]) if self._meter_connected() else []
         if not readings:
             self.win.after(100, lambda: self._xy_read(target))
             return
         p = sum(readings) / len(readings)
         run["n"] += 1
+        sx0, sy0 = run["start"]
+        self._log("xy_reading", time.monotonic() - run["t_arrive"] + run.get("last_move_s", 0.0),
+                  f"#{run['n']} at ({target[0] - sx0:+.0f}, {target[1] - sy0:+.0f}) um: move "
+                  f"{run.get('last_move_s', 0.0):.2f} s, {p:.5g} mW from {len(readings)} readings")
         if run["best"] is None or p > run["best"][2]:
             run["best"] = (target[0], target[1], p)
         sx, sy = run["start"]
@@ -2251,6 +2411,9 @@ class CalibrationWindow:
             sx, sy = run["start"]
 
             def moved(_pos) -> None:
+                self._log("optimize_xy", time.monotonic() - run["t0"],
+                          f"{why}, {run['n']} readings, moving {run['move_s']:.1f} s, best "
+                          f"({best[0] - sx:+.0f}, {best[1] - sy:+.0f}) um at {best[2]:.5g} mW")
                 self.lbl_xy.config(
                     text=f"{why}: moved ({best[0] - sx:+.0f}, {best[1] - sy:+.0f}) \u00b5m, {best[2]:.4g} mW "
                     f"after {run['n']} readings", fg="#006600")
