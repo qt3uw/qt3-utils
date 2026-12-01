@@ -71,11 +71,13 @@ METER_WL_TOLERANCE_NM = 0.5
 METER_LOG_PATH = Path.home() / ".qt3utils" / "qt3power_meter_log.csv"
 
 # Automatic sweep (SuperK + meter). A point is recorded once the meter has been steady:
-# at least SETTLE_MIN_S after the change, and the last SETTLE_WINDOW_S of readings within
-# SETTLE_TOL of each other. After SETTLE_TIMEOUT_S the sweep pauses and asks.
+# at least SETTLE_MIN_S after the change, and the averages of the last two SETTLE_WINDOW_S
+# windows agree within the "Settle within" tolerance (no more drift; noise averages out).
+# The recorded power is the average of the last window plus the readings taken during the
+# DAQ read. After SETTLE_TIMEOUT_S the sweep pauses and asks.
 SETTLE_MIN_S = 3.0
 SETTLE_WINDOW_S = 2.0
-SETTLE_TOL = 0.01
+DEFAULT_SETTLE_TOL_PCT = 1.0
 SETTLE_TIMEOUT_S = 45.0
 SWEEP_POLL_MS = 250
 DEFAULT_SWEEP_WAVELENGTHS = "500-750:25, 800-950:50, 980, 1000"
@@ -1473,7 +1475,9 @@ class CalibrationWindow:
 
     # ---- points ----
 
-    def add_point(self) -> None:
+    def add_point(self, extra_meter_readings: Optional[List[float]] = None, quiet: bool = False) -> None:
+        """Read the DAQ and add a point. extra_meter_readings (from the sweep's settled window) are
+        averaged with the meter readings taken during the DAQ read; quiet skips the spread warning."""
         if str(self.btn_add.cget("state")) == "disabled":
             return
         name = self._name()
@@ -1530,7 +1534,7 @@ class CalibrationWindow:
             self.meter.start_capture()
         voltage = self._read_voltage("Add Point")
         if use_meter:
-            readings = self.meter.stop_capture()
+            readings = self.meter.stop_capture() + list(extra_meter_readings or [])
             if voltage is None:
                 return
             if not readings and self.meter.state.power_mw is not None:
@@ -1545,7 +1549,7 @@ class CalibrationWindow:
                                      parent=self.win)
                 return
             spread = (max(readings) - min(readings)) / power if len(readings) > 1 else 0.0
-            if spread > 0.05:
+            if spread > 0.05 and not quiet:
                 if not messagebox.askyesno(
                     "Add Point",
                     f"The meter varied by {spread * 100:.0f}% during the reading "
@@ -1684,13 +1688,18 @@ class CalibrationWindow:
         self.btn_sweep_stop = tk.Button(r3, text="Stop", command=lambda: self.stop_sweep("stopped"),
                                         state="disabled")
         self.btn_sweep_stop.pack(side="left", padx=4)
+        tk.Label(r3, text="Settle within (%):").pack(side="left", padx=(8, 0))
+        self.ent_settle = tk.Entry(r3, width=5)
+        self.ent_settle.insert(0, f"{load_settings().get('sweep_settle_pct', DEFAULT_SETTLE_TOL_PCT):g}")
+        self.ent_settle.pack(side="left", padx=2)
         self.lbl_sweep = tk.Label(r3, text="", fg="#555555", justify="left", anchor="w")
         self.lbl_sweep.pack(side="left", padx=8)
         _attach_tooltip(
             r3,
             f"For each wavelength and power: set the SuperK filter, wait for its motors, set the meter, "
-            f"then wait until the meter is steady (at least {SETTLE_MIN_S:g} s, last {SETTLE_WINDOW_S:g} s "
-            f"within {SETTLE_TOL * 100:g}%), and Read DAQ + Add with the meter's reading. The SuperK's "
+            f"then wait until the meter stops drifting (at least {SETTLE_MIN_S:g} s, and the averages of "
+            f"the last two {SETTLE_WINDOW_S:g} s windows agree within 'Settle within'), then Read DAQ + Add "
+            "with the average of the last window and the readings during the DAQ read. The SuperK's "
             "original filter settings are restored at the end. Emission is never touched.",
         )
         self._update_sweep_state()
@@ -1794,12 +1803,19 @@ class CalibrationWindow:
         except ValueError as e:
             messagebox.showerror("Sweep", f"Check the wavelengths and powers: {e}", parent=self.win)
             return
+        try:
+            settle_tol = float(self.ent_settle.get()) / 100
+            if settle_tol <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Sweep", "Settle within (%) must be a positive number.", parent=self.win)
+            return
         if self.var_sweep_frac.get() and max(powers) > 1:
             messagebox.showerror("Sweep", "Fractions of max must be at most 1.", parent=self.win)
             return
         try:
             update_settings({"sweep_wavelengths": self.ent_sweep_wl.get(), "sweep_powers": self.ent_sweep_p.get(),
-                             "sweep_fractions": self.var_sweep_frac.get()})
+                             "sweep_fractions": self.var_sweep_frac.get(), "sweep_settle_pct": settle_tol * 100})
         except OSError:
             pass
         bandwidth = self.app.linewidths[name] or 10.0
@@ -1814,7 +1830,7 @@ class CalibrationWindow:
             return
         self.ent_power.delete(0, tk.END)
         self.var_meter_fill.set(True)
-        self._sweep = {"wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
+        self._sweep = {"tol": settle_tol, "wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
                        "i_wl": 0, "i_p": 0, "n": n, "done": 0, "skipped": [], "t0": time.monotonic()}
         self._update_sweep_state()
         self._sweep_next_wavelength()
@@ -1896,20 +1912,23 @@ class CalibrationWindow:
                 return
             m = self.meter.state
             ok_wl = m.wavelength_nm is not None and abs(m.wavelength_nm - wl) <= METER_WL_TOLERANCE_NM
-            recent = self.meter.recent(SETTLE_WINDOW_S)
-            spread = None
-            if len(recent) >= 3 and sum(recent) > 0:
-                mean = sum(recent) / len(recent)
-                spread = (max(recent) - min(recent)) / mean
+            both = self.meter.recent(2 * SETTLE_WINDOW_S)
+            last = self.meter.recent(SETTLE_WINDOW_S)
+            prev = both[: len(both) - len(last)]
+            spread = None  # drift between the two window averages, as a fraction
+            if len(prev) >= 3 and len(last) >= 3:
+                m_prev, m_last = sum(prev) / len(prev), sum(last) / len(last)
+                if m_last > 0:
+                    spread = abs(m_last - m_prev) / m_last
             steady = (not st.moving and ok_wl and waited >= SETTLE_MIN_S and spread is not None
-                      and spread <= SETTLE_TOL)
+                      and spread <= sw["tol"])
             if steady:
-                self._sweep_record()
+                self._sweep_record(last)
                 return
             if waited > SETTLE_TIMEOUT_S:
                 why = ("filter motors still moving" if st.moving else
                        "meter not at this wavelength" if not ok_wl else
-                       f"meter still varying by {spread * 100:.1f}%" if spread is not None else "no meter readings")
+                       f"meter still drifting by {spread * 100:.1f}%" if spread is not None else "no meter readings")
                 if messagebox.askyesno(
                     "Sweep", f"{wl:g} nm, {sw['targets'][sw['i_p']]:.3g} mW: not steady after "
                     f"{SETTLE_TIMEOUT_S:g} s ({why}).\n\nYes: skip this point and go on. No: stop the sweep.",
@@ -1922,7 +1941,7 @@ class CalibrationWindow:
                     self.stop_sweep("stopped")
                 return
             status = "filter moving" if st.moving else ("meter wavelength" if not ok_wl else (
-                f"settling ({spread * 100:.1f}%)" if spread is not None else "settling"))
+                f"settling (drift {spread * 100:.1f}%)" if spread is not None else "settling"))
             self.lbl_sweep.config(
                 text=f"{wl:g} nm, {sw['targets'][sw['i_p']]:.3g} mW: {status}, {waited:.0f} s   "
                 f"[{sw['done']}/{sw['n']}]")
@@ -1930,12 +1949,12 @@ class CalibrationWindow:
 
         self._superk_call(self.superk.read_state(), check, "read")
 
-    def _sweep_record(self) -> None:
+    def _sweep_record(self, settled_readings: List[float]) -> None:
         sw = self._sweep
         det = self._detector()
         before = len(det.points)
         self.ent_power.delete(0, tk.END)
-        self.add_point()
+        self.add_point(extra_meter_readings=settled_readings, quiet=True)
         if self._sweep is not sw:
             return
         if len(det.points) == before:
