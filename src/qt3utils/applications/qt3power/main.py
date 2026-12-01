@@ -45,6 +45,7 @@ from qt3utils.applications.qt3power.superk import (
     read_superk_settings,
 )
 from qt3utils.applications.qt3power.pm100d import MeterWorker, PM100D, SimulatedPM100D
+from qt3utils.applications.qt3power.micrometers import MicrometerXY, SimulatedMicrometerXY
 from qt3utils.applications.qt3power.paths import (
     DEFAULT_PATH_CONFIG,
     PATH_CONFIG_PATH,
@@ -82,6 +83,47 @@ SETTLE_TIMEOUT_S = 45.0
 SWEEP_POLL_MS = 250
 DEFAULT_SWEEP_WAVELENGTHS = "500-750:25, 800-950:50, 980, 1000"
 DEFAULT_SWEEP_POWERS = "1, 0.5, 0.15"
+
+# Optimize XY: move the TQLM XY micrometers to maximize the power meter reading.
+XY_DEFAULT_RANGE_UM = 1000.0  # never further than this from the start, in X or Y
+XY_MIN_STEP_UM = 10.0
+XY_SETTLE_S = 0.4  # after each move, before averaging
+XY_AVERAGE_S = 0.6  # meter readings averaged per position
+XY_IMPROVE = 0.003  # a step must raise the reading by this fraction to count
+
+
+def xy_search(x0: float, y0: float, range_um: float):
+    """Hill-climb generator: yields (x, y) to measure, receives the meter reading there.
+
+    Coordinate search with steps range/4, then smaller (x0.4) down to XY_MIN_STEP_UM; keeps within
+    +/- range_um of the start. Returns (x, y, power) of the best position (StopIteration.value).
+    """
+    best = (x0, y0)
+    best_p = yield best
+    step = max(range_um / 4.0, XY_MIN_STEP_UM)
+    while True:
+        improved = True
+        while improved:
+            improved = False
+            for axis in (0, 1):
+                for sign in (1, -1):
+                    moved = False
+                    while True:
+                        cand = list(best)
+                        cand[axis] += sign * step
+                        if abs(cand[0] - x0) > range_um + 1e-6 or abs(cand[1] - y0) > range_um + 1e-6:
+                            break
+                        p = yield tuple(cand)
+                        if p > best_p * (1 + XY_IMPROVE):
+                            best, best_p, moved, improved = tuple(cand), p, True, True
+                        else:
+                            break
+                    if moved:
+                        break  # don't try the other direction on this axis after progress
+        if step <= XY_MIN_STEP_UM:
+            break
+        step = max(step * 0.4, XY_MIN_STEP_UM)
+    return best[0], best[1], best_p
 
 
 def parse_wavelength_list(text: str) -> List[float]:
@@ -1335,6 +1377,33 @@ class CalibrationWindow:
         )
         self.var_meter_fill = tk.BooleanVar(value=True)
 
+        xy_row = tk.Frame(self.points_frame)
+        xy_row.pack(fill="x", padx=4, pady=(2, 0))
+        tk.Label(xy_row, text="XY micrometers:").pack(side="left")
+        self.btn_xy = tk.Button(xy_row, text="Optimize XY", command=self.start_xy_optimize)
+        self.btn_xy.pack(side="left", padx=4)
+        tk.Label(xy_row, text="within \u00b1").pack(side="left")
+        self.ent_xy_range = tk.Entry(xy_row, width=6)
+        self.ent_xy_range.insert(0, f"{load_settings().get('xy_range_um', XY_DEFAULT_RANGE_UM):g}")
+        self.ent_xy_range.pack(side="left")
+        tk.Label(xy_row, text="\u00b5m").pack(side="left", padx=(2, 6))
+        self.btn_xy_stop = tk.Button(xy_row, text="Stop", state="disabled",
+                                     command=lambda: self._xy_finish("stopped", go_best=True))
+        self.btn_xy_stop.pack(side="left")
+        self.lbl_xy = tk.Label(xy_row, text="", fg="#555555")
+        self.lbl_xy.pack(side="left", padx=6)
+        _attach_tooltip(
+            xy_row,
+            "Moves the XY micrometers to maximize the power meter reading (beam centered on the sensor): "
+            "a hill climb in X and Y with shrinking steps, never further than the range from where it starts, "
+            "ending at the best position. Close QT3 Microscope first (only one program can hold the stage); "
+            "the position is written back to QT3 Microscope's saved position. No cryostat limits: use only "
+            "with the meter above the cryostat.",
+        )
+        self.xy: Optional[MicrometerXY] = None
+        self._xy_run: Optional[dict] = None
+        self.meter_dark_mw: Dict[str, Optional[float]] = {name: None for name in DETECTOR_NAMES}
+
         add = tk.Frame(self.points_frame)
         add.pack(fill="x", padx=4, pady=4)
         tk.Label(add, text="Power at objective (mW):").pack(side="left")
@@ -1444,16 +1513,27 @@ class CalibrationWindow:
         return v1 if name == "PDA50B2" else v2
 
     def measure_dark(self) -> None:
+        use_meter = self._meter_connected()
+        if use_meter:
+            self.meter.start_capture()
         v = self._read_voltage("Measure Dark")
+        readings = self.meter.stop_capture() if use_meter else []
         if v is None:
             return
         self.dark_v[self._name()] = v
+        # The meter's own reading with the laser off (room light on the sensor), subtracted from
+        # every meter-filled point.
+        self.meter_dark_mw[self._name()] = sum(readings) / len(readings) if readings else None
         self._show_dark()
         self.checks["dark"].set(True)
 
     def _show_dark(self) -> None:
         v = self.dark_v[self._name()]
-        self.lbl_dark.config(text="not measured" if v is None else f"{v * 1000:+.2f} mV")
+        m = self.meter_dark_mw.get(self._name()) if hasattr(self, "meter_dark_mw") else None
+        text = "not measured" if v is None else f"{v * 1000:+.2f} mV"
+        if v is not None and m is not None:
+            text += f", meter {m * 1000:+.3g} \u00b5W (subtracted)"
+        self.lbl_dark.config(text=text)
 
     def _update_points_state(self) -> None:
         if not hasattr(self, "btn_add"):
@@ -1543,7 +1623,7 @@ class CalibrationWindow:
                 messagebox.showerror("Add Point", "No power meter reading arrived. Type the power instead.",
                                      parent=self.win)
                 return
-            power = sum(readings) / len(readings)
+            power = sum(readings) / len(readings) - (self.meter_dark_mw.get(name) or 0.0)
             if power <= 0:
                 messagebox.showerror("Add Point", f"The meter read {power:.4g} mW. Is the beam on the sensor?",
                                      parent=self.win)
@@ -1673,6 +1753,9 @@ class CalibrationWindow:
         self.var_sweep_frac = tk.BooleanVar(value=load_settings().get("sweep_fractions", True))
         tk.Radiobutton(r2, text="x max available", variable=self.var_sweep_frac, value=True).pack(side="left")
         tk.Radiobutton(r2, text="mW", variable=self.var_sweep_frac, value=False).pack(side="left")
+        self.var_sweep_xy = tk.BooleanVar(value=load_settings().get("sweep_optimize_xy", False))
+        tk.Checkbutton(r2, text="Optimize XY at each wavelength", variable=self.var_sweep_xy).pack(
+            side="left", padx=(8, 0))
         _attach_tooltip(
             r2,
             "Wavelengths: values and ranges, e.g. 500-750:25, 800, 980 (ranges include both ends).\n"
@@ -1815,7 +1898,8 @@ class CalibrationWindow:
             return
         try:
             update_settings({"sweep_wavelengths": self.ent_sweep_wl.get(), "sweep_powers": self.ent_sweep_p.get(),
-                             "sweep_fractions": self.var_sweep_frac.get(), "sweep_settle_pct": settle_tol * 100})
+                             "sweep_fractions": self.var_sweep_frac.get(), "sweep_settle_pct": settle_tol * 100,
+                             "sweep_optimize_xy": self.var_sweep_xy.get()})
         except OSError:
             pass
         bandwidth = self.app.linewidths[name] or 10.0
@@ -1830,7 +1914,7 @@ class CalibrationWindow:
             return
         self.ent_power.delete(0, tk.END)
         self.var_meter_fill.set(True)
-        self._sweep = {"tol": settle_tol, "wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
+        self._sweep = {"xy": self.var_sweep_xy.get(), "tol": settle_tol, "wls": wls, "powers": powers, "frac": self.var_sweep_frac.get(), "bw": bandwidth,
                        "i_wl": 0, "i_p": 0, "n": n, "done": 0, "skipped": [], "t0": time.monotonic()}
         self._update_sweep_state()
         self._sweep_next_wavelength()
@@ -1838,6 +1922,9 @@ class CalibrationWindow:
     def stop_sweep(self, why: str) -> None:
         sw = self._sweep
         self._sweep = None
+        if sw is not None and self._xy_run is not None:
+            self._xy_run["on_done"] = None
+            self._xy_finish("stopped", go_best=True)
         if sw is not None:
             extra = f"; no point at {', '.join(sw['skipped'])}" if sw["skipped"] else ""
             self.lbl_sweep.config(text=f"Sweep {why}: {sw['done']} of {sw['n']} points{extra}.")
@@ -1872,7 +1959,16 @@ class CalibrationWindow:
             else:
                 top = st.est_max_mw or float("inf")
                 sw["targets"] = [min(p, top) for p in sw["powers"]]
-            self._sweep_next_power()
+            if not sw["xy"]:
+                self._sweep_next_power()
+                return
+            # Center the meter at the strongest setting, then go through the powers.
+            def at_max(st2) -> None:
+                self._show_superk_state(st2)
+                self.lbl_sweep.config(text=f"{wl:g} nm: optimizing XY...")
+                self.win.after(int(1000 * SETTLE_MIN_S), lambda: self.start_xy_optimize(
+                    on_done=lambda ok: self._sweep_next_power() if ok else self.stop_sweep("stopped: Optimize XY")))
+            self._superk_call(self.superk.set_filter(wl, sw["bw"], max(sw["targets"])), at_max, "set power")
 
         self._superk_call(self.superk.set_filter(wl, sw["bw"], None), got_state, "set wavelength")
 
@@ -1967,6 +2063,135 @@ class CalibrationWindow:
         self.lbl_sweep.config(text=f"[{sw['done']}/{sw['n']}] {self.lbl_last.cget('text')}; about {left / 60:.0f} min left")
         self._sweep_next_power()
 
+    # ---- Optimize XY (micrometers) ----
+
+    def start_xy_optimize(self, on_done=None) -> None:
+        if self._xy_run is not None:
+            return
+        if not self._meter_connected():
+            messagebox.showerror("Optimize XY", "Connect the power meter first.", parent=self.win)
+            if on_done:
+                on_done(False)
+            return
+        try:
+            rng = float(self.ent_xy_range.get())
+            if not 0 < rng <= 3000:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Optimize XY", "The range must be between 0 and 3000 \u00b5m.", parent=self.win)
+            if on_done:
+                on_done(False)
+            return
+        try:
+            update_settings({"xy_range_um": rng})
+        except OSError:
+            pass
+        self._xy_run = {"range": rng, "on_done": on_done, "gen": None, "n": 0, "start": None, "best": None}
+        self.btn_xy.config(state="disabled")
+        self.btn_xy_stop.config(state="normal")
+        if self.xy is None:
+            sim = load_settings().get("pm100d_resource") == "SIM"
+            xy = (SimulatedMicrometerXY if sim else MicrometerXY)("TQLM")
+            self.lbl_xy.config(text="connecting...")
+            self._xy_future(xy.open(), lambda pos: self._xy_connected(xy, pos), "connect")
+        else:
+            self._xy_begin(self.xy.position)
+
+    def _xy_future(self, fut, on_ok, what: str) -> None:
+        def poll() -> None:
+            if not self.win.winfo_exists():
+                return
+            if not fut.done():
+                self.win.after(30, poll)
+                return
+            try:
+                result = fut.result()
+            except Exception as e:
+                self.lbl_xy.config(text=f"{what} failed: {e}", fg="red")
+                self._xy_finish(f"{what} failed", go_best=False)
+                return
+            on_ok(result)
+        poll()
+
+    def _xy_connected(self, xy: MicrometerXY, pos) -> None:
+        self.xy = xy
+        self._xy_begin(pos)
+
+    def _xy_begin(self, pos) -> None:
+        run = self._xy_run
+        if run is None:
+            return
+        x0, y0 = pos
+        run["start"] = (x0, y0)
+        run["gen"] = xy_search(x0, y0, run["range"])
+        target = next(run["gen"])  # the start itself: measure it without moving
+        self.lbl_xy.config(text="measuring the start...", fg="#555555")
+        self._xy_measure_at(target, moved=False)
+
+    def _xy_measure_at(self, target, moved: bool = True) -> None:
+        run = self._xy_run
+        if run is None:
+            return
+
+        def arrived(_pos=None) -> None:
+            if self._xy_run is not run:
+                return
+            run["t_arrive"] = time.monotonic()
+            self.win.after(int(1000 * (XY_SETTLE_S + XY_AVERAGE_S)), lambda: self._xy_read(target))
+
+        if moved:
+            self._xy_future(self.xy.move_to(*target), arrived, "move")
+        else:
+            arrived()
+
+    def _xy_read(self, target) -> None:
+        run = self._xy_run
+        if run is None:
+            return
+        readings = self.meter.recent(XY_AVERAGE_S) if self._meter_connected() else []
+        if not readings:
+            self.win.after(100, lambda: self._xy_read(target))
+            return
+        p = sum(readings) / len(readings)
+        run["n"] += 1
+        if run["best"] is None or p > run["best"][2]:
+            run["best"] = (target[0], target[1], p)
+        sx, sy = run["start"]
+        self.lbl_xy.config(
+            text=f"#{run['n']}: ({target[0] - sx:+.0f}, {target[1] - sy:+.0f}) \u00b5m from start, "
+            f"{p:.4g} mW (best {run['best'][2]:.4g})", fg="#555555")
+        try:
+            nxt = run["gen"].send(p)
+        except StopIteration as stop:
+            bx, by, bp = stop.value
+            run["best"] = (bx, by, bp)
+            self._xy_finish("done", go_best=True)
+            return
+        self._xy_measure_at(nxt)
+
+    def _xy_finish(self, why: str, go_best: bool) -> None:
+        run = self._xy_run
+        if run is None:
+            return
+        self._xy_run = None
+        self.btn_xy.config(state="normal")
+        self.btn_xy_stop.config(state="disabled")
+        on_done = run["on_done"]
+        best = run["best"]
+        if go_best and best is not None and self.xy is not None:
+            sx, sy = run["start"]
+
+            def moved(_pos) -> None:
+                self.lbl_xy.config(
+                    text=f"{why}: moved ({best[0] - sx:+.0f}, {best[1] - sy:+.0f}) \u00b5m, {best[2]:.4g} mW "
+                    f"after {run['n']} readings", fg="#006600")
+                if on_done:
+                    on_done(why == "done")
+            self._xy_future(self.xy.move_to(best[0], best[1]), moved, "move to best")
+        else:
+            if on_done:
+                on_done(False)
+
     # ---- power meter ----
 
     def _meter_connected(self) -> bool:
@@ -2054,6 +2279,10 @@ class CalibrationWindow:
             self.stop_sweep("stopped")
         if self.superk is not None:
             self._disconnect_superk(restore=False)  # stop_sweep already queued the restore
+        self._xy_run = None
+        if self.xy is not None:
+            self.xy.close()
+            self.xy = None
         if self.meter is not None:
             self.meter.close()
             self.meter = None
