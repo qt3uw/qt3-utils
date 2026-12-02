@@ -28,10 +28,7 @@ mirror (the VQLM's PDA100A2: 532 nm laser with M5 up, SuperK with M5 down)
 has a laser: entry naming an optics slot and the mirror. The slot then
 follows the mirror, so the newest calibration for that laser (and gain)
 loads by itself, and each laser keeps its own wavelength (fixed_wavelength_nm
-pins one, e.g. 532). A detector with white_light: true also sees the
-white light source the flip mirrors can put in (VQLM WL mirror): while it is
-in, the lasers are blocked and the reading shows "WL in" instead of mW
-(the volts still show). uncalibrated_v_to_mw gives a laser a polynomial to use
+pins one, e.g. 532). uncalibrated_v_to_mw gives a laser a polynomial to use
 until it has a calibration. Reads run on the hub's DAQ worker, so they never overlap other DAQ
 jobs, and pause while the standalone qt3santec has the DAQ for a sweep.
 """
@@ -51,7 +48,8 @@ MW_FONT = ("TkDefaultFont", 18, "bold")
 V_FONT = ("TkDefaultFont", 9)
 SATURATION_FRACTION = 0.95
 DETECTOR_MAX_OUTPUT_V = 10.0
-STATUS_COLOR_KEYS = {"current": "green", "older": "amber", "wrong_optics": "red", "default": "orange"}
+STATUS_COLOR_KEYS = {"current": "green", "older": "amber", "wrong_optics": "red", "default": "orange",
+                     "outdated": "red"}
 
 
 SUPERK_POLL_MS = 2000
@@ -362,6 +360,9 @@ class CalibratedPowerPanel:
                 status, short, color = "fallback", "Old polynomial: not calibrated yet", C.orange
             else:
                 short = self._short_status(status, self.cal_paths[name], library)
+            r["outdated"] = status == "outdated"
+            r["status"].config(fg=C.red if r["outdated"] else C.text,
+                               font=("TkDefaultFont", 9, "bold") if r["outdated"] else "TkDefaultFont")
             r["status_full"] = text
             r["status"].config(text=short)
             d = r["dot"]
@@ -382,6 +383,8 @@ class CalibratedPowerPanel:
             return f"Calibrated {day}".strip()
         if status == "older":
             return f"Older calibration {day}, newer exists".strip()
+        if status == "outdated":
+            return "OUTDATED: recalibrate"
         if status == "wrong_optics":
             return "Calibration doesn't match optics or gain"
         return "Thorlabs default curve"
@@ -574,6 +577,11 @@ class CalibratedPowerPanel:
         cal_btn.pack(side="left")
         ToolTip(cal_btn, "Calibrate a detector against the PM100D power meter at the objective. "
                          "Saved calibrations load here by themselves.")
+        flag_btn = ttk.Button(ctrl, text="Flag outdated...", command=self.flag_outdated)
+        flag_btn.pack(side="left", padx=(4, 0))
+        ToolTip(flag_btn, "After an alignment change (or anything else that changes the light reaching the "
+                          "photodiode): mark the calibrations in use now as outdated. Readings show in red, "
+                          "not to be trusted, until a new calibration is saved. Undo in Calibrate > Files.")
         chans = ", ".join(f"{d['name']} on {self.device}/{d['channel']}" for d in self.detectors)
         ttk.Label(ctrl, text=chans, foreground=C.muted).pack(side="left", padx=8)
 
@@ -588,6 +596,29 @@ class CalibratedPowerPanel:
         if self.path_error is not None:
             self._say(f"Could not read the qt3power optics file ({self.path_error}); using the built-in path.",
                       problem=True)
+
+    def flag_outdated(self):
+        """Flag the calibration file each detector uses now as outdated."""
+        from tkinter import messagebox, simpledialog
+        in_use = [(n, p) for n, p in self.cal_paths.items() if p is not None]
+        if not in_use:
+            messagebox.showinfo("Flag outdated", "No saved calibration is in use now.", parent=self.section)
+            return
+        names = "\n".join(f"{n}: {p.name}" for n, p in in_use)
+        note = simpledialog.askstring(
+            "Flag outdated", f"Flag these calibrations as outdated?\n\n{names}\n\nReadings will show in red "
+            "until a new calibration is saved.\n\nReason (optional, e.g. 'realigned the SuperK path'):",
+            parent=self.section)
+        if note is None:  # canceled
+            return
+        for n, p in in_use:
+            try:
+                self.cal.set_outdated(p, True, note.strip())
+            except Exception as e:
+                self._say(f"Could not flag {p.name}: {e}", problem=True)
+                continue
+            self._say(f"{n}: {p.name} flagged outdated" + (f" ({note.strip()})" if note.strip() else ""))
+        self._refresh_status()
 
     def _toggle_running(self):
         if self.running:
@@ -699,23 +730,11 @@ class CalibratedPowerPanel:
         entry.configure(state="disabled" if fixed else "normal")
         r["wl_src"].config(text="fixed" if fixed else "")
 
-    def _wl_in(self, name):
-        """True while the white light mirror is in and this detector sees it."""
-        det = next((d for d in self.detectors if d["name"] == name), {})
-        flippers = getattr(self.hub, "flippers", None)
-        if not det.get("white_light") or flippers is None or not hasattr(flippers, "white_light_in"):
-            return False
-        return bool(flippers.white_light_in())
-
     def _laser_tick(self):
         """Follow the flip mirror that picks each detector's laser (VQLM: M5 up 532 nm, down SuperK)."""
         if self._closing:
             return
         flippers = getattr(self.hub, "flippers", None)
-        wl_now = tuple(self._wl_in(d["name"]) for d in self.detectors)
-        if wl_now != getattr(self, "_wl_shown", None):
-            self._wl_shown = wl_now
-            self._show()
         for lc in {lc["slot"]: lc for lc in self.laser_cfg.values()}.values():
             slot, mirror = lc["slot"], lc["mirror"]
             up = flippers.is_up(mirror) if flippers is not None else None
@@ -962,38 +981,29 @@ class CalibratedPowerPanel:
             if name not in self.last:
                 continue
             v, pk = self.last[name]
-            wl_in = self._wl_in(name)
-            if r.get("laser_lbl") is not None:
-                r["laser_lbl"].config(text=f"{self.laser_of(name) or ''}{' blocked' if wl_in else ''}",
-                                      fg=C.faint if wl_in else C.accent)
-            if wl_in:
-                # The white light reaches the detector and the lasers are
-                # blocked: a laser calibration would give a made-up number.
-                powers.append(None)
-                for k in ("mw", "big_mw"):
-                    r[k].configure(text="WL in", fg=C.faint)
-            else:
-                try:
-                    p = self.to_mw(name, v)
-                except Exception as e:
-                    logger.warning("power conversion failed for %s: %r", name, e)
-                    p = float("nan")
-                powers.append(p)
-                for k in ("mw", "big_mw"):
-                    r[k].configure(text=f"{p:.4f}", fg=C.reading)
+            try:
+                p = self.to_mw(name, v)
+            except Exception as e:
+                logger.warning("power conversion failed for %s: %r", name, e)
+                p = float("nan")
+            powers.append(p)
+            for k in ("mw", "big_mw"):
+                r[k].configure(text=f"{p:.4f}", fg=C.red if r.get("outdated") else C.reading)
             gain = self.gains.get(name)
             r["volts"].configure(text=f"{v:.4f} V" + (f" · {gain} dB" if gain is not None else ""))
             r["big_v"].configure(text=f"{v:.4f} V")
             r["sat"].config(text="SATURATED" if pk >= SATURATION_FRACTION * DETECTOR_MAX_OUTPUT_V else "")
-        if powers and all(p is None for p in powers):
-            self.section.set_summary("WL in: lasers blocked")
-            self.set_status("WL in", GRAY)
-        elif powers:
-            summary = " · ".join("WL in" if p is None else f"{p:.4f}" for p in powers)
-            summary += " mW"
+        if powers:
+            summary = " · ".join(f"{p:.4f}" for p in powers) + " mW"
             self.section.set_summary(summary)
             saturated = any(r["sat"].cget("text") for r in self.rows)
-            self.set_status(summary, ORANGE if saturated else GREEN)
+            outdated = [r["key"] for r in self.rows if r.get("outdated")]
+            self.set_status(summary, RED if outdated else ORANGE if saturated else GREEN)
+            alert = (f"{', '.join(outdated)} calibration flagged outdated: do not trust the reading; recalibrate."
+                     if outdated else None)
+            if alert != getattr(self, "_outdated_alert", None):
+                self._outdated_alert = alert
+                self.section.set_alert(alert)
 
     def close(self):
         self._closing = True

@@ -37,6 +37,7 @@ Pure Python/numpy, no tkinter or nidaqmx, so it can be tested off the lab PC.
 """
 
 import json
+import os
 import datetime
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -373,6 +374,10 @@ class CalibrationFileInfo:
     saved: datetime.datetime
     optics: Dict[str, List[str]]  # detector -> optics labels of its points (detectors with points only)
     gains: Dict[str, List[int]]  # detector -> gains (dB) of its points
+    # Flagged outdated by hand ({"when": ..., "note": ...}), or None. It still
+    # loads (newest wins as before), but its readings are shown as not to be
+    # trusted until a newer calibration is saved.
+    outdated: Optional[dict] = None
 
 
 def scan_calibration_files(folders: List[Path]) -> List[CalibrationFileInfo]:
@@ -406,7 +411,9 @@ def scan_calibration_files(folders: List[Path]) -> List[CalibrationFileInfo]:
                     if det.points:
                         optics[n] = calibration_optics(det)
                         gains[n] = calibration_gains(det)
-                found[f.resolve()] = CalibrationFileInfo(f, saved, optics, gains)
+                flag = data.get("outdated")
+                found[f.resolve()] = CalibrationFileInfo(f, saved, optics, gains,
+                                                         flag if isinstance(flag, dict) else None)
                 _SCAN_CACHE[f.resolve()] = (stamp, found[f.resolve()])
             except Exception:
                 continue  # unreadable or not a calibration: ignore
@@ -432,11 +439,29 @@ def newest_calibration_file(
     )
 
 
+def set_outdated(path: Path, outdated: bool, note: str = "") -> None:
+    """Flag a calibration file as outdated, e.g. after an alignment change (or
+    clear the flag). Readings with it are marked as not to be trusted; the
+    points stay in the file and the flag can be cleared again."""
+    path = Path(path).expanduser()
+    data = _read_calibration_file(path)
+    if outdated:
+        data["outdated"] = {"when": datetime.datetime.now().isoformat(timespec="seconds"), "note": note or ""}
+    else:
+        data.pop("outdated", None)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+    _SCAN_CACHE.pop(path.resolve(), None)
+
+
 # Calibration status shown in the main window, per detector.
 STATUS_CURRENT = "current"  # newest saved calibration for the installed optics (or unsaved, same optics)
 STATUS_OLDER = "older"  # right optics, but a newer file with the same optics exists
 STATUS_WRONG_OPTICS = "wrong_optics"  # measured with different optics or gain than now set
 STATUS_DEFAULT = "default"  # no calibration: Thorlabs curves
+STATUS_OUTDATED = "outdated"  # the loaded file is flagged outdated: recalibrate
 
 
 def calibration_status(
@@ -462,6 +487,11 @@ def calibration_status(
         return STATUS_WRONG_OPTICS, f"{name} - taken at {gain_label(gains)}, but {gain_db} dB is set"
     if loaded_path is None or dirty:
         return STATUS_CURRENT, f"{name} - {current}"
+    loaded_info = next((i for i in library if i.path.resolve() == Path(loaded_path).resolve()), None)
+    if loaded_info is not None and loaded_info.outdated:
+        note = loaded_info.outdated.get("note") or ""
+        return STATUS_OUTDATED, (f"{name} - flagged OUTDATED{': ' + note if note else ''}. "
+                                 "Do not trust the readings; recalibrate.")
     newest = newest_calibration_file(library, det.name, installed, gain_db)
     loaded_saved = next(
         (i.saved for i in library if i.path.resolve() == Path(loaded_path).resolve()), None

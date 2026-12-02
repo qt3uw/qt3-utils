@@ -17,6 +17,7 @@ from qt3utils.applications.qt3power.calibration import (
     STATUS_CURRENT,
     STATUS_DEFAULT,
     STATUS_OLDER,
+    STATUS_OUTDATED,
     STATUS_WRONG_OPTICS,
     calibration_gains,
     calibration_optics,
@@ -265,6 +266,7 @@ STATUS_COLORS = {
     STATUS_OLDER: "#b08d00",
     STATUS_WRONG_OPTICS: "#cc0000",
     STATUS_DEFAULT: "#d96c00",
+    STATUS_OUTDATED: "#cc0000",
 }
 
 _STALE_LOCK_TOOLTIP = (

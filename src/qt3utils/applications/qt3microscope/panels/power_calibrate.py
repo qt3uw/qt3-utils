@@ -68,6 +68,105 @@ class _Label(ttk.Label):
         return str(super().cget("foreground" if key == "fg" else key))
 
 
+class CalibrationFilesDialog:
+    """The saved calibrations for one detector, newest first. Flag one as
+    outdated (e.g. after an alignment change): it still loads, but the power
+    panel shows its readings in red as not to be trusted until a newer
+    calibration is saved. The flag can be cleared again."""
+
+    COLS = ("saved", "optics", "gain", "state")
+
+    def __init__(self, tab):
+        self.tab = tab
+        self.panel = tab.panel
+        self.cal = tab.cal
+        self.name = tab.name()
+        px = tab.px
+        self.win = tk.Toplevel(tab.win)
+        self.win.title(f"{self.name} calibrations")
+        self.win.configure(bg=C.bg)
+        self.win.transient(tab.win.winfo_toplevel())
+        _Label(self.win, text=f"{self.name} calibrations, newest first. The power panel uses the newest one that "
+                              "matches the laser, optics and gain. Flag one outdated after an alignment change: its "
+                              "readings show in red, not to be trusted, until you save a new calibration.",
+               wraplength=px(620), justify="left").pack(fill="x", padx=10, pady=(8, 4))
+        box = ttk.Frame(self.win)
+        box.pack(fill="both", expand=True, padx=10)
+        self.tree = ttk.Treeview(box, columns=self.COLS, show="headings", height=12, selectmode="browse")
+        for c, title, w in zip(self.COLS, ("Saved", "Laser / optics", "Gain", "State"), (140, 260, 70, 220)):
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=px(w), anchor="w")
+        sb = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("outdated", foreground=C.faint)
+        self.tree.tag_configure("inuse", foreground=C.green)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._buttons())
+        row = ttk.Frame(self.win)
+        row.pack(fill="x", padx=10, pady=8)
+        ttk.Label(row, text="Note").pack(side="left")
+        self.ent_note = ttk.Entry(row, width=30)
+        self.ent_note.pack(side="left", padx=4)
+        ToolTip(self.ent_note, "Why it is outdated (optional), e.g. 'objective re-centered'. Saved in the file.")
+        self.btn_flag = ttk.Button(row, text="Flag outdated", command=lambda: self._set(True))
+        self.btn_flag.pack(side="left", padx=4)
+        self.btn_clear = ttk.Button(row, text="Clear flag", command=lambda: self._set(False))
+        self.btn_clear.pack(side="left")
+        ttk.Button(row, text="Close", command=self.win.destroy).pack(side="right")
+        self.files = {}
+        self.fill()
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        self.files = {}
+        in_use = self.panel.cal_paths.get(self.name)
+        for info in self.panel._library():
+            if self.name not in info.optics:
+                continue
+            gains = info.gains.get(self.name) or []
+            gain = ", ".join(f"{g} dB" for g in gains) or "unknown"
+            if info.outdated:
+                note = info.outdated.get("note") or ""
+                state = "outdated" + (f": {note}" if note else "")
+                tag = "outdated"
+            elif in_use is not None and Path(in_use).resolve() == info.path.resolve():
+                state, tag = "in use now", "inuse"
+            else:
+                state, tag = "", ""
+            iid = self.tree.insert("", "end", values=(info.saved.strftime("%Y-%m-%d %H:%M"),
+                                                      "; ".join(info.optics[self.name]), gain, state),
+                                   tags=(tag,) if tag else ())
+            self.files[iid] = info
+        self._buttons()
+
+    def _selected(self):
+        sel = self.tree.selection()
+        return self.files.get(sel[0]) if sel else None
+
+    def _buttons(self):
+        info = self._selected()
+        self.btn_flag.configure(state="normal" if (info is not None and not info.outdated) else "disabled")
+        self.btn_clear.configure(state="normal" if (info is not None and info.outdated) else "disabled")
+
+    def _set(self, outdated):
+        info = self._selected()
+        if info is None:
+            return
+        try:
+            self.cal.set_outdated(info.path, outdated, self.ent_note.get().strip())
+        except Exception as e:
+            messagebox.showerror("Calibration files", f"Could not change {info.path.name}: {e}", parent=self.win)
+            return
+        logger.info("%s %s as outdated", "flagged" if outdated else "cleared", info.path)
+        self.tab._msg.set(f"{info.path.name} {'flagged outdated' if outdated else 'no longer flagged'}")
+        self.panel._load_newest()
+        self.panel._refresh_status()
+        if not self.tab.dirty:
+            self.tab._start_points()  # follow the calibration now in use
+        self.fill()
+
+
 class CalibrateTab:
     """Closable tab after XYZ Optimization (a window of its own when there is no tab bar)."""
 
@@ -114,15 +213,6 @@ class CalibrateTab:
     # -- state from the panel ------------------------------------------------
     def name(self):
         return self.var_det.get()
-
-    def _wl_blocked(self):
-        """True (and says so) while the white light mirror is in: the lasers are
-        blocked and the white light reaches the detector, so no dark or point."""
-        wl_in = getattr(self.panel, "_wl_in", None)
-        if wl_in is None or not wl_in(self.name()):
-            return False
-        self._msg.set("White light is in: flip it out (flip mirrors) before calibrating.")
-        return True
 
     def wavelength(self):
         return self.panel.wavelengths[self.name()]
@@ -288,6 +378,10 @@ class CalibrateTab:
         self.btn_save.pack(side="right")
         self.btn_new = ttk.Button(bottom, text="New (clear points)", command=self.new_points)
         self.btn_new.pack(side="right", padx=6)
+        files_btn = ttk.Button(bottom, text="Files...", command=self.open_files)
+        files_btn.pack(side="right")
+        ToolTip(files_btn, "This detector's saved calibrations: flag one as outdated (its readings show in "
+                           "red until you recalibrate) or clear the flag.")
         self.lbl_status = _Label(bottom, text="", fg=C.muted, anchor="w", justify="left")
         self.lbl_status.pack(side="left", fill="x")
         self._status_tip = ""
@@ -325,6 +419,9 @@ class CalibrateTab:
         model = self.panel.path_model
         det.point_transmission = lambda p: (model.transmission(name, p.wavelength_nm, p.path, p.linewidth_nm)
                                             if p.path else 1.0)
+
+    def open_files(self):
+        CalibrationFilesDialog(self)
 
     def new_points(self):
         if self.dirty and not messagebox.askyesno("Calibrate", "Clear the unsaved points?", parent=self.win):
@@ -658,10 +755,6 @@ class CalibrateTab:
         then(ok) runs after."""
         if self._busy:
             return
-        if self._wl_blocked():
-            if then is not None:
-                then(False)
-            return
         self._busy = "dark"
         key = self.current_key()
         laser = self._dark_laser()
@@ -738,8 +831,6 @@ class CalibrateTab:
     # -- points --------------------------------------------------------------------
     def add_point(self):
         if self._busy or self._sweep is not None or str(self.btn_add.cget("state")) == "disabled":
-            return
-        if self._wl_blocked():
             return
         typed = self.ent_power.get().strip()
         power = None
@@ -913,8 +1004,6 @@ class CalibrateTab:
 
     def start_sweep(self):
         if self._busy or self._sweep is not None:
-            return
-        if self._wl_blocked():
             return
         self._update_state()
         if self.current_key() != self.key:

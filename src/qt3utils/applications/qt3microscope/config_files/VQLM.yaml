@@ -19,11 +19,6 @@ QT3MICROSCOPE:
   # No PLE tab on the VQLM (Kendall, 2026-11-06).
   measurements: ["Camera", "Image scan", "XYZ Optimization"]
 
-  # When the window opens more than 2 hours after it last closed (or for the
-  # first time): open this tab and put the flip mirrors in this preset
-  # (Kendall, 2026-12-02: Camera tab with the white light in).
-  fresh_start: {tab: "Camera", preset: "WL - Camera"}
-
   # Strip along the bottom. VQLM micrometers are manual, so no XY box.
   bottom:
     scope_label: "Scope — SPCM"
@@ -92,9 +87,6 @@ QT3MICROSCOPE:
           fixed_wavelength_nm: {532nm: 532}
           # Calibrate turns this laser off with the Laser (QICK-DAWG) panel for its dark reading.
           dark_laser: 532nm
-          # The white light (flippers: white_light:) also reaches it: while the
-          # WL mirror is in, the reading shows "WL in" instead of mW.
-          white_light: true
           uncalibrated_v_to_mw: {532nm: [7.5461e-4, 0.64023, -8.3511e-3]}
           # While it sees the SuperK, its wavelength and linewidth come from the
           # SuperK link (the panel's SuperK Connect button).
@@ -145,34 +137,23 @@ QT3MICROSCOPE:
       sync_pulse_low_ms: 15.0
       sync_pulse_high_ms: 15.0
       flippers:
-        # tip: what the mirror does, shown in its button's tooltip (Kendall, 2026-12-02).
-        - {name: M5, line: port1/line2, tip: "↓ SuperK"}
-        - {name: M6, line: port1/line3, tip: "↓ SPCM"}
-        - {name: M7, line: port1/line4, tip: "↓ Camera, ↑ Spectrometer"}
-        - {name: M8, line: port1/line5, tip: "↓ g(2)"}
-        # White light mirror (Kendall, 2026-12-02): down puts the white light
-        # source in, which blocks both lasers; up takes it out.
-        - {name: M9, line: port1/line6, tip: "↓ WL"}
-      white_light: {mirror: M9, in: down}
+        - {name: M5, line: port1/line2}
+        - {name: M6, line: port1/line3}
+        - {name: M7, line: port1/line4}
+        - {name: M8, line: port1/line5}
       # Automatic switching (File > Preferences): which mirrors move when the
       # Camera tab opens ("camera") and when the scan tabs open or a scan or the
       # scope starts ("counter"). M5 (532 nm / SuperK) is not listed, so the
-      # excitation choice stays. counter = the Confocal presets (M8 up), with
-      # the white light out so the last chosen laser reaches the sample. The
-      # Camera tab leaves the white light as it is.
+      # excitation choice stays. counter = the Confocal presets (M8 up).
       auto:
         camera: {M6: up, M7: down}
-        counter: {M9: up, M6: down, M8: up}
-      # full_row: true gives a preset a row to itself. "WL - Camera" leaves M5
-      # alone, so the laser choice comes back when the white light goes out.
-      # The laser presets take the white light out.
+        counter: {M6: down, M8: up}
       presets:
-        - {label: "WL - Camera", targets: {M9: down, M6: up, M7: down}, full_row: true}
-        - {label: "532nm - Camera", targets: {M9: up, M5: up, M6: up, M7: down}}
-        - {label: "532nm - SPCM - Confocal", targets: {M9: up, M5: up, M6: down, M8: up}}
-        - {label: "532nm - SPCM - g(2)", targets: {M9: up, M5: up, M6: down, M8: down}}
-        - {label: "532nm - Spectrometer", targets: {M9: up, M5: up, M6: up, M7: up}}
-        - {label: "SuperK - Camera", targets: {M9: up, M5: down, M6: up, M7: down}}
-        - {label: "SuperK - SPCM - Confocal", targets: {M9: up, M5: down, M6: down, M8: up}}
-        - {label: "SuperK - SPCM - g(2)", targets: {M9: up, M5: down, M6: down, M8: down}}
-        - {label: "SuperK - Spectrometer", targets: {M9: up, M5: down, M6: up, M7: up}}
+        - {label: "532nm - Camera", targets: {M5: up, M6: up, M7: down}}
+        - {label: "532nm - SPCM - Confocal", targets: {M5: up, M6: down, M8: up}}
+        - {label: "532nm - SPCM - g(2)", targets: {M5: up, M6: down, M8: down}}
+        - {label: "532nm - Spectrometer", targets: {M5: up, M6: up, M7: up}}
+        - {label: "SuperK - Camera", targets: {M5: down, M6: up, M7: down}}
+        - {label: "SuperK - SPCM - Confocal", targets: {M5: down, M6: down, M8: up}}
+        - {label: "SuperK - SPCM - g(2)", targets: {M5: down, M6: down, M8: down}}
+        - {label: "SuperK - Spectrometer", targets: {M5: down, M6: up, M7: up}}
