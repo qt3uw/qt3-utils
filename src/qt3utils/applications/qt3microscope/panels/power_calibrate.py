@@ -529,7 +529,7 @@ class CalibrateTab:
 
     def measure_dark(self, then=None):
         """Dark reading for this detector, laser and gain. When the laser panel switches this laser,
-        the laser is turned off for it and back on after (if it was on); otherwise the user turns it off.
+        the laser is turned off for it and back on after (unless it was known to be off); otherwise the user turns it off.
         then(ok) runs after."""
         if self._busy:
             return
@@ -546,7 +546,10 @@ class CalibrateTab:
                 then(ok)
 
         def restore(ok):
-            if laser is not None and was_on:
+            # Back on unless it was known to be off: the laser panel often doesn't know the
+            # state (after a restart it says "unknown"), and points need the laser on anyway.
+            if laser is not None and was_on is not False:
+                self.lbl_hint.config(text="Turning the laser back on...", fg=C.muted)
                 def back(ok2, err):
                     if not ok2:
                         messagebox.showerror("Measure Dark", f"Could not turn the laser back on: {err}",
