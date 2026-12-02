@@ -37,7 +37,7 @@ jobs, and pause while the standalone qt3santec has the DAQ for a sweep.
 """
 
 import logging
-import time
+import time  # noqa: F401
 import tkinter as tk
 from tkinter import ttk
 
@@ -55,112 +55,9 @@ STATUS_COLOR_KEYS = {"current": "green", "older": "amber", "wrong_optics": "red"
                      "outdated": "red"}
 
 
-SUPERK_POLL_MS = 2000
-SUPERK_STATE_KEY = "qt3microscope_superk_connected"
-
-
-class SuperKLink:
-    """One read link to the SuperK CHROMATUNE, shared by the power panel and its Calibrate window.
-
-    The SuperK takes one Ethernet client at a time (close NKT CONTROL's Ethernet
-    link first). While connected it is read every couple of seconds; `state` is
-    the last qt3power SuperKFilterState (center_nm, bandwidth_nm, power, moving...).
-    Calibrate's sweep sets the filter through `control`. Nothing here touches emission.
-    """
-
-    def __init__(self, widget, connection=None):
-        from qt3utils.applications.qt3power import superk
-        self._widget = widget
-        conn = dict(connection or {})
-        sim = str(conn.get("laser_ip", "")).upper() == "SIM"
-        self.control = (superk.SimulatedSuperKFilterControl if sim else superk.SuperKFilterControl)(conn)
-        self.state = None
-        self.error = ""
-        self.status = "not connected"  # not connected / connecting / connected / error
-        self.paused = False  # the sweep pauses polling while it drives the filter
-        self._listeners = []
-        self._polling = False
-
-    @property
-    def connected(self):
-        return self.status == "connected"
-
-    def listen(self, fn):
-        self._listeners.append(fn)
-
-    def _notify(self):
-        for fn in list(self._listeners):
-            try:
-                fn()
-            except Exception as e:
-                logger.warning("SuperK listener failed: %r", e)
-
-    def _call(self, future, on_ok, what):
-        def check():
-            if not future.done():
-                self._widget.after(50, check)
-                return
-            try:
-                result = future.result()
-            except Exception as e:
-                logger.warning("SuperK %s failed: %r", what, e)
-                self.error = str(e)
-                if what in ("connect", "read"):
-                    self.status = "error"
-                    self.control.close()
-                self._notify()
-                return
-            on_ok(result)
-        self._widget.after(50, check)
-
-    def connect(self):
-        if self.status in ("connected", "connecting"):
-            return
-        self.status, self.error = "connecting", ""
-        self._notify()
-
-        def ok(state):
-            self.status, self.state = "connected", state
-            _save_superk_connected(True)
-            self._notify()
-            if not self._polling:
-                self._polling = True
-                self._widget.after(SUPERK_POLL_MS, self._poll)
-        self._call(self.control.open(), ok, "connect")
-
-    def disconnect(self):
-        self.status = "not connected"
-        self.state = None
-        _save_superk_connected(False)
-        self.control.close()
-        self._notify()
-
-    def _poll(self):
-        if not self.connected:
-            self._polling = False
-            return
-        if not self.paused:
-            def ok(state):
-                self.state = state
-                self._notify()
-            self._call(self.control.read_state(), ok, "read")
-        self._widget.after(SUPERK_POLL_MS, self._poll)
-
-    def close(self):
-        if self.status != "not connected":
-            self.status = "not connected"
-            try:
-                self.control.close().result(timeout=3)
-            except Exception:
-                pass
-
-
-def _save_superk_connected(on):
-    try:
-        from qt3utils.applications.qt3power import calibration as cal
-        cal.update_settings({SUPERK_STATE_KEY: bool(on)})
-    except Exception:
-        pass
+# The SuperK link now lives in superk_link.py, shared with the SuperK section (2026-12-02).
+from qt3utils.applications.qt3microscope.superk_link import (  # noqa: E402,F401
+    SUPERK_POLL_MS, SUPERK_STATE_KEY, SuperKLink, _save_superk_connected, get_link)
 
 
 def _path_config(optics):
@@ -244,9 +141,10 @@ class CalibratedPowerPanel:
         self.superk_dets = {d["name"]: d["superk"] for d in self.detectors if d.get("superk")}
         self.superk = None
         if self.superk_dets:
-            self.superk = SuperKLink(section.body, cfg.get("superk_connection"))
+            # One link per window, shared with the SuperK section (made there first if it has one).
+            self.superk = get_link(hub, section.body, cfg.get("superk_connection"),
+                                   setup=getattr(hub, "setup", ""))
             self.superk.listen(self._superk_changed)
-            hub.superk_link = self.superk
         self.cal_paths = {d["name"]: None for d in self.detectors}
         self._wire()
 
@@ -260,8 +158,6 @@ class CalibratedPowerPanel:
             self._apply_superk()
         hub.on_close(self.close)
         section.after(500, self._santec_tick)
-        if self.superk is not None and settings.get(SUPERK_STATE_KEY):
-            section.after(800, self.superk.connect)
         if self.laser_cfg:
             section.after(300, self._laser_tick)
         if cfg.get("auto_start", True):
@@ -771,8 +667,10 @@ class CalibratedPowerPanel:
         self.section.after(500, self._laser_tick)
 
     def _toggle_superk(self):
-        if self.superk.status in ("connected", "connecting"):
+        if self.superk.status in ("connected", "connecting", "checking", "requesting"):
             self.superk.disconnect()
+        elif self.superk.status == "held":
+            self.superk.request_control()
         else:
             self.superk.connect()
 
@@ -796,9 +694,14 @@ class CalibratedPowerPanel:
                 text += ", emission OFF"
             self.superk_lbl.config(text=text, fg=C.text)
             self.superk_btn.config(text="Disconnect")
-        elif sk.status == "connecting":
-            self.superk_lbl.config(text="connecting...", fg=C.muted)
-            self.superk_btn.config(text="Disconnect")
+        elif sk.status in ("connecting", "checking", "requesting"):
+            self.superk_lbl.config(text={"checking": f"asking {sk.peer_name}...",
+                                         "requesting": f"waiting for {sk.peer_name} to let go..."}
+                                   .get(sk.status, "connecting..."), fg=C.muted)
+            self.superk_btn.config(text="Cancel" if sk.status != "connecting" else "Disconnect")
+        elif sk.status == "held":
+            self.superk_lbl.config(text=f"in use by {sk.held_by}", fg=C.muted)
+            self.superk_btn.config(text="Request")
         elif sk.status == "error":
             self.superk_lbl.config(text=f"error: {sk.error}", fg=C.red)
             self.superk_btn.config(text="Connect")
@@ -890,8 +793,12 @@ class CalibratedPowerPanel:
             return
         if lw is not None:
             lw.configure(state="normal")
-        if sk.status == "connecting":
+        if sk.status in ("connecting", "checking", "requesting"):
             text, tip = "Connecting to the SuperK...", ""
+        elif sk.status == "held":
+            text = f"SuperK in use by {sk.held_by}: type λ here"
+            tip = (f"The {sk.held_by} QT3 Microscope holds the SuperK. Type its wavelength here and its linewidth "
+                   "under ⚙, or take the SuperK with Request control in the SuperK section.")
         elif sk.status == "error":
             text = "SuperK not read: type λ here, Δλ under ⚙"
             tip = ("Can't read the SuperK (is NKT CONTROL connected to it?). Type the SuperK wavelength here and "

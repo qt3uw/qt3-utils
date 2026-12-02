@@ -135,6 +135,7 @@ class MicroscopeWindow:
                 pass  # .ico only works on Windows; other systems keep the default icon
 
         self.hub = Hub(window)  # before the body: the XY micrometer box uses it
+        self.hub.setup = self.setup  # the SuperK link names this microscope to the other PC
         js_cfg = (self.profile.get("hardware") or {}).get("joystick")
         if js_cfg:  # one USB joystick shared by the XY box and the piezos
             from qt3utils.applications.qt3microscope.joystick_control import JoystickControl
@@ -721,6 +722,14 @@ class MicroscopeWindow:
                                                 set_status=self._chip_setter("santec"))
             except Exception as e:
                 self._panel_failed("santec", e)
+        if "superk" in self.sections and "superk" in hw:
+            try:
+                from qt3utils.applications.qt3microscope.panels.superk import SuperKPanel
+                self._clear_note("superk")
+                self.superk_panel = SuperKPanel(self.sections["superk"], self.hub, hw["superk"],
+                                                set_status=self._chip_setter("superk"), setup=self.setup)
+            except Exception as e:
+                self._panel_failed("superk", e)
         if "power" in self.sections and "power" in hw:
             try:
                 if hw["power"].get("model") == "qt3power":  # TQLM: qt3power's calibrations and optics

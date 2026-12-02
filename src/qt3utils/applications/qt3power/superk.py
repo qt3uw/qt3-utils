@@ -161,6 +161,11 @@ class SuperKFilterControl:
     def set_filter(self, center_nm: float, bandwidth_nm: float, power_mw: Optional[float]):
         return _NKT_THREAD.submit(self._set_filter, center_nm, bandwidth_nm, power_mw)
 
+    def set_emission(self, on: bool):
+        """Emission on or off (main module reg 0x30: 3 = on, 0 = off, as qt3chromatune). Used only by
+        QT3 Microscope's SuperK section; the calibration sweep never calls it."""
+        return _NKT_THREAD.submit(self._set_emission, bool(on))
+
     # ---- worker thread ----
 
     def _nkt(self):
@@ -237,6 +242,22 @@ class SuperKFilterControl:
             watchdog_s=watchdog,
         )
 
+    def _set_emission(self, on: bool) -> SuperKFilterState:
+        if not self.is_open:
+            raise RuntimeError("SuperK link is not open.")
+        self._write("registerWriteU8", MAIN_MODULE, 0x30, 3 if on else 0, -1)
+        # Emission takes a moment to switch (intermediate states while ramping).
+        deadline = time.monotonic() + 5.0
+        while True:
+            time.sleep(0.2)
+            state = self._read_state()
+            if state.emission_on == on or time.monotonic() > deadline:
+                break
+        if state.emission_on != on:
+            raise RuntimeError(f"The SuperK did not turn emission {'on' if on else 'off'} "
+                               "(interlock open, or the key switch off?).")
+        return state
+
     def _set_filter(self, center_nm: float, bandwidth_nm: float, power_mw: Optional[float]) -> SuperKFilterState:
         if not self.is_open:
             raise RuntimeError("SuperK link is not open.")
@@ -283,6 +304,10 @@ class SimulatedSuperKFilterControl(SuperKFilterControl):
         self._s.moving = time.monotonic() < self._move_until
         self._s.est_max_mw = 10.5 - abs(self._s.center_nm - 800) / 100
         return dataclasses.replace(self._s)
+
+    def _set_emission(self, on):
+        self._s.emission_on = bool(on)
+        return self._read_state()
 
     def _set_filter(self, center_nm, bandwidth_nm, power_mw):
         self._s.center_nm, self._s.bandwidth_nm = round(center_nm, 1), round(bandwidth_nm, 1)

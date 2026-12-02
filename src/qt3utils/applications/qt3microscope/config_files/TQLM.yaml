@@ -9,7 +9,7 @@ QT3MICROSCOPE:
   # Status strip along the top, left to right.
   status:
     - {key: santec, label: "Santec"}
-    - {key: superk, label: "SuperK", hidden: true}  # hidden for now (Kendall, 2026-11-30)
+    - {key: superk, label: "SuperK"}  # back on both setups (Kendall, 2026-12-02)
     - {key: power, label: "P obj"}
     - {key: counts, label: "Scope - SNSPD"}
     - {key: micrometers, label: "Micrometers"}
@@ -30,13 +30,25 @@ QT3MICROSCOPE:
     - {key: santec, label: "Santec", open: true}
     - {key: flippers, label: "Flip mirrors", open: true}
     - {key: power, label: "Power at objective", open: true}
-    - {key: superk, label: "SuperK", open: false, hidden: true, note: "qt3chromatune moves here in a later TQLM step."}
+    - {key: superk, label: "SuperK", open: false}  # emission ON/OFF is in the header
     - {key: stage, label: "Stage (piezos)", open: false}
     - {key: pulseblaster, label: "Pulse Blaster", open: false, hidden: true, note: "qt3pb moves here in a later TQLM step."}
 
   # Hardware settings. A drawer section gets a working panel when its
   # hardware is listed here.
   hardware:
+    # SuperK CHROMATUNE section (formerly qt3chromatune; Kendall 2026-12-02). One
+    # link per window, shared with the power panel and its calibration sweep.
+    # The same laser's fiber moves between the VQLM and the TQLM, and it takes
+    # one Ethernet client at a time, so before connecting this PC asks the
+    # other microscope's QT3 Microscope (peer) whether it holds the SuperK, over
+    # TCP port 50557 (needs the inbound firewall rule on each PC; see
+    # superk_peer.py). host_ip: this PC on the laser's network; laser_ip: the
+    # SuperK, as in NKT CONTROL ("SIM" for a simulated one).
+    superk:
+      host_ip: "3.3.44.52"
+      laser_ip: "3.3.44.56"
+      peer: {name: VQLM, ip: "3.3.44.51"}
     # Santec drawer (formerly qt3santec's Initialization and Manual Control):
     # the OSU-110 optical switch and the TSL lasers behind it (Kendall,
     # 2026-11-18). Each unit answers one program at a time, so close the

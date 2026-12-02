@@ -9,6 +9,7 @@ QT3MICROSCOPE:
   # Status strip along the top, left to right.
   status:
     - {key: laser, label: "Laser"}
+    - {key: superk, label: "SuperK"}
     - {key: power, label: "P obj"}
     - {key: counts, label: "Scope - SPCM"}
     - {key: piezo, label: "Piezo"}
@@ -34,12 +35,25 @@ QT3MICROSCOPE:
     - {key: laser, label: "Laser", open: false}  # ON/OFF toggle is in the header
     - {key: flippers, label: "Flip mirrors", open: true}
     - {key: power, label: "Power at objective", open: true}
+    - {key: superk, label: "SuperK", open: false}  # emission ON/OFF is in the header
     - {key: stage, label: "Stage (piezos)", open: false}
     # No Pulse Blaster section on the VQLM (Kendall, 2026-11-06).
 
   # Hardware settings. A drawer section gets a working panel when its
   # hardware is listed here.
   hardware:
+    # SuperK CHROMATUNE section (formerly qt3chromatune; Kendall 2026-12-02). One
+    # link per window, shared with the power panel and its calibration sweep.
+    # The same laser's fiber moves between the VQLM and the TQLM, and it takes
+    # one Ethernet client at a time, so before connecting this PC asks the
+    # other microscope's QT3 Microscope (peer) whether it holds the SuperK, over
+    # TCP port 50557 (needs the inbound firewall rule on each PC; see
+    # superk_peer.py). host_ip: this PC on the laser's network; laser_ip: the
+    # SuperK, as in NKT CONTROL ("SIM" for a simulated one).
+    superk:
+      host_ip: "3.3.44.51"
+      laser_ip: "3.3.44.56"
+      peer: {name: TQLM, ip: "3.3.44.52"}
     # Snapshots go to the first reachable snapshot_dirs entry (default: the
     # M drive, M:\qt3microscope_camera or \\host-m.coral.uw.edu\mhome\...),
     # else Documents\qt3microscope_camera. Add e.g. snapshot_dirs: ['M:\my_folder'].

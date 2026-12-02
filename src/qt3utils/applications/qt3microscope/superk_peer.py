@@ -1,0 +1,198 @@
+"""
+SuperK hand-over between the two microscopes' PCs (VQLM 3.3.44.51, TQLM 3.3.44.52).
+
+The SuperK CHROMATUNE takes one Ethernet client at a time, and its fiber moves
+between the microscopes. So that one QT3 Microscope does not fight the other
+for the laser, each one runs a tiny listener on the lab network (TCP port
+50557). Before connecting to the SuperK, a PC asks the other one whether it
+holds the SuperK, and it can ask the other one to let go ("Request control").
+
+Messages are one line of JSON each way:
+    {"op": "status"}                    -> {"ok": true, "setup": "TQLM", "holds": true, "busy": false, ...}
+    {"op": "release", "from": "VQLM"}   -> {"ok": true, "accepted": true}   (released soon after)
+
+Windows lets the other PC in only with a firewall rule (admin PowerShell, once):
+    VQLM: New-NetFirewallRule -DisplayName "QT3 Microscope SuperK link (from TQLM)" -Direction Inbound
+          -Protocol TCP -LocalPort 50557 -RemoteAddress 3.3.44.52 -Action Allow
+    TQLM: same with "(from VQLM)" and -RemoteAddress 3.3.44.51
+
+Test the link between the PCs (no SuperK needed, nothing touches the laser):
+    on one PC:        python -m qt3utils.applications.qt3microscope.superk_peer listen
+    on the other PC:  python -m qt3utils.applications.qt3microscope.superk_peer ask 3.3.44.51
+"""
+
+import json
+import logging
+import queue
+import socket
+import sys
+import threading
+import time
+
+logger = logging.getLogger(__name__)
+
+PORT = 50557
+ASK_TIMEOUT_S = 1.0
+MAX_LINE = 4096
+
+
+def ask(ip, message, port=PORT, timeout=ASK_TIMEOUT_S):
+    """Send one message to the other PC's listener and return its reply (a dict).
+
+    Raises OSError (refused, timed out, unreachable) or ValueError (bad reply).
+    """
+    with socket.create_connection((ip, int(port)), timeout=timeout) as s:
+        s.settimeout(timeout)
+        s.sendall((json.dumps(message) + "\n").encode("utf-8"))
+        data = b""
+        while not data.endswith(b"\n") and len(data) < MAX_LINE:
+            chunk = s.recv(MAX_LINE)
+            if not chunk:
+                break
+            data += chunk
+    reply = json.loads(data.decode("utf-8"))
+    if not isinstance(reply, dict):
+        raise ValueError(f"unexpected reply {reply!r}")
+    return reply
+
+
+class PeerListener:
+    """Answers the other PC from a background thread.
+
+    status_fn() returns the dict sent for {"op": "status"}; it must be quick and
+    thread-safe (e.g. return a dict the Tk thread keeps up to date). Release
+    requests are queued; the Tk thread takes them with pop_requests().
+    """
+
+    def __init__(self, status_fn, port=PORT, bind=""):
+        self.status_fn = status_fn
+        self.port = int(port)
+        self.bind = bind
+        self.requests = queue.Queue()
+        self.error = ""
+        self._sock = None
+        self._stop = False
+        self._thread = None
+
+    def start(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            if sys.platform.startswith("win"):
+                # Do not let a second copy of the program share the port.
+                s.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", 0x7FFFFFFB), 1)
+            s.bind((self.bind, self.port))
+            s.listen(4)
+            s.settimeout(0.5)
+        except OSError as e:
+            self.error = f"could not listen on port {self.port}: {e}"
+            logger.warning("SuperK peer listener: %s", self.error)
+            return False
+        self._sock = s
+        self._thread = threading.Thread(target=self._loop, name="superk-peer", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self):
+        self._stop = True
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def pop_requests(self):
+        out = []
+        while True:
+            try:
+                out.append(self.requests.get_nowait())
+            except queue.Empty:
+                return out
+
+    def _loop(self):
+        while not self._stop:
+            try:
+                conn, addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle(conn, addr)
+            except Exception as e:
+                logger.warning("SuperK peer: request from %s failed: %r", addr, e)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle(self, conn, addr):
+        conn.settimeout(2.0)
+        data = b""
+        while not data.endswith(b"\n") and len(data) < MAX_LINE:
+            chunk = conn.recv(MAX_LINE)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            msg = json.loads(data.decode("utf-8"))
+            op = msg.get("op")
+        except Exception:
+            msg, op = {}, None
+        if op == "status":
+            reply = dict(self.status_fn())
+            reply["ok"] = True
+        elif op == "release":
+            self.requests.put({"from": str(msg.get("from", addr[0])), "ip": addr[0], "time": time.time()})
+            reply = {"ok": True, "accepted": True}
+        else:
+            reply = {"ok": False, "error": f"unknown request {op!r}"}
+        conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+
+def _main(argv):
+    usage = ("python -m qt3utils.applications.qt3microscope.superk_peer listen\n"
+             "python -m qt3utils.applications.qt3microscope.superk_peer ask <other PC's IP>")
+    if len(argv) >= 1 and argv[0] == "listen":
+        me = socket.gethostname()
+        listener = PeerListener(lambda: {"setup": me, "holds": False, "busy": False, "test": True})
+        if not listener.start():
+            print("FAILED:", listener.error)
+            print("Is QT3 Microscope (or another listen test) already running on this PC?")
+            return 1
+        print(f"Listening on TCP port {PORT} as '{me}'. Leave this open, run 'ask' on the other PC.")
+        print("Press Ctrl+C to stop.")
+        try:
+            while True:
+                time.sleep(0.5)
+                for r in listener.pop_requests():
+                    print(f"  release request from {r['from']} ({r['ip']})")
+        except KeyboardInterrupt:
+            listener.stop()
+            print("Stopped.")
+        return 0
+    if len(argv) >= 2 and argv[0] == "ask":
+        ip = argv[1]
+        t0 = time.perf_counter()
+        try:
+            reply = ask(ip, {"op": "status"}, timeout=3.0)
+        except socket.timeout:
+            print(f"FAILED: no answer from {ip}:{PORT} within 3 s.")
+            print("Most likely the firewall rule is missing on that PC (or 'listen' is not running there).")
+            return 1
+        except ConnectionRefusedError:
+            print(f"FAILED: {ip} refused the connection: the PC is reachable but nothing is listening.")
+            print("Start 'listen' on that PC first.")
+            return 1
+        except OSError as e:
+            print(f"FAILED: {e}")
+            return 1
+        dt = (time.perf_counter() - t0) * 1000
+        print(f"OK: {ip} answered in {dt:.0f} ms: {reply}")
+        return 0
+    print(usage)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))
