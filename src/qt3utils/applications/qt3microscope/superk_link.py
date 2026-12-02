@@ -327,21 +327,28 @@ class SuperKLink:
         self._say(f"Let go of the SuperK: the {who} QT3 Microscope asked for it. Emission was left as it was.")
 
     # -- writes (SuperK section) -------------------------------------------------
-    def set_filter(self, center_nm, bandwidth_nm, on_ok=None, on_error=None):
+    def _write(self, future, what, on_ok=None, on_error=None):
         def ok(state):
             self.state = state
             self._notify()
             if on_ok:
                 on_ok(state)
-        self.run(self.control.set_filter(center_nm, bandwidth_nm, None), ok, "set filter", on_error)
+        self.run(future, ok, what, on_error)
+
+    def set_filter(self, center_nm, bandwidth_nm, on_ok=None, on_error=None):
+        self._write(self.control.set_filter(center_nm, bandwidth_nm, None), "set filter", on_ok, on_error)
 
     def set_emission(self, on, on_ok=None, on_error=None):
-        def ok(state):
-            self.state = state
-            self._notify()
-            if on_ok:
-                on_ok(state)
-        self.run(self.control.set_emission(on), ok, "set emission", on_error)
+        self._write(self.control.set_emission(on), "set emission", on_ok, on_error)
+
+    def set_shutter(self, open_, on_ok=None, on_error=None):
+        self._write(self.control.set_shutter(open_), "set shutter", on_ok, on_error)
+
+    def set_power(self, power_mw, on_ok=None, on_error=None):
+        self._write(self.control.set_power(power_mw), "set power", on_ok, on_error)
+
+    def set_picker_ratio(self, ratio, on_ok=None, on_error=None):
+        self._write(self.control.set_picker_ratio(ratio), "set rep rate", on_ok, on_error)
 
     def close(self):
         """Window closing: let go of the SuperK (emission untouched) and stop listening."""

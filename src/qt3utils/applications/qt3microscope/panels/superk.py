@@ -1,17 +1,23 @@
 """
 SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on both setups.
 
-- Header toggle: emission ON (green) / OFF (gray), "?" (orange) when unknown.
-  Turning it on asks first, naming this microscope, because the same laser's
-  fiber moves between the VQLM and the TQLM.
-- Body: the filter's center wavelength and bandwidth (read every 2 s), and
-  boxes to set them (read back after setting).
+- Header button (the light at the sample, Kendall 2026-12-02):
+    OFF (gray, emission off): asks first, naming this microscope (the fiber
+      moves between the VQLM and the TQLM), then closes the shutter, turns
+      emission on, waits for it to settle and opens the shutter -> ON.
+    ON (green, shutter open): closes the shutter -> CLOSED.
+    CLOSED (yellow, emission on, shutter closed): opens the shutter -> ON.
+  "Laser off" in the body turns emission off.
+- Body: center wavelength, linewidth (filter bandwidth), output power (mW, the
+  front panel's power, with the most it can give at this setting) and rep rate
+  (seed rate / pulse picker ratio, with its period); each with Set and read
+  back. A "check interlock" warning, and the watchdog time.
 - ⚙ (shown by itself while not connected): Connect / Disconnect, and Request
   control while the other microscope holds the SuperK.
 
 The link is the window's one SuperK link (superk_link.py), shared with the
 power panel and its calibration sweep. Disconnecting and closing the window
-leave emission as it is.
+leave emission and the shutter as they are.
 """
 
 import logging
@@ -24,9 +30,30 @@ from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED
 
 logger = logging.getLogger(__name__)
 
-# CHROMATUNE filter limits (product guide): 400-1000 nm center, 5-50 nm wide.
+# CHROMATUNE filter limits: 400-1000 nm center, 5-50 nm wide (profile can change them).
 CENTER_MIN_NM, CENTER_MAX_NM = 400.0, 1000.0
 BW_MIN_NM, BW_MAX_NM = 5.0, 50.0
+YELLOW = "#e6c200"
+SETTLE_MS = 2000  # after emission comes on, before the shutter opens
+# Pulse picker ratios offered in the rep rate list (any rate can be typed).
+RATIOS = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 26, 32, 39, 52, 64, 78, 104, 128, 156, 208, 260, 312, 390, 520)
+
+
+def _seed_mhz():
+    try:
+        from qt3utils.applications.qt3power.superk import SEED_REP_RATE_MHZ
+        return float(SEED_REP_RATE_MHZ)
+    except Exception:
+        return 78.0
+
+
+def rate_text(ratio, seed=None):
+    """'39 MHz (25.64 ns)' for a pulse picker ratio."""
+    f = (seed or _seed_mhz()) / ratio
+    period_ns = 1e3 / f
+    f_txt = f"{f:.4g} MHz" if f >= 1 else f"{f * 1e3:.4g} kHz"
+    p_txt = f"{period_ns:.4g} ns" if period_ns < 1000 else f"{period_ns / 1e3:.4g} µs"
+    return f"{f_txt} ({p_txt})"
 
 
 class SuperKPanel:
@@ -40,10 +67,13 @@ class SuperKPanel:
                        float(self.cfg.pop("center_max_nm", CENTER_MAX_NM)),
                        float(self.cfg.pop("bw_min_nm", BW_MIN_NM)),
                        float(self.cfg.pop("bw_max_nm", BW_MAX_NM)))
+        self.max_ratio = int(self.cfg.pop("max_picker_ratio", 520))
+        self.seed = _seed_mhz()
         self.link = get_link(hub, section.body, self.cfg, setup=self.setup)
-        self._busy = False
+        self._busy = ""  # what is running ("" = nothing)
         self._auto_gear = False
         self._filled = False
+        self._warned_interlock = False
         self._build(section.body)
         self.link.listen(self._changed)
         self._changed()
@@ -68,7 +98,7 @@ class SuperKPanel:
                 + "The SuperK takes one program at a time: close NKT CONTROL's Ethernet link first. "
                 "The power panel and its calibration sweep use this same connection.")
         ToolTip(self.disconnect_btn, "Lets go of the SuperK so the other microscope or NKT CONTROL can "
-                "connect. Emission is left as it is.")
+                "connect. Emission and the shutter are left as they are.")
         self.peer_lbl = tk.Label(gear, text="", fg=C.muted, anchor="w", justify="left")
         self.peer_lbl.pack(fill="x", pady=(4, 0))
 
@@ -81,31 +111,89 @@ class SuperKPanel:
 
         grid = ttk.Frame(body)
         grid.pack(fill="x", pady=(2, 0))
-        ttk.Label(grid, text="λ").pack(side="left")
-        self.wl_entry = ttk.Entry(grid, width=7)
+        grid.columnconfigure(4, weight=1)
+
+        def label(text, row, col, **kw):
+            ttk.Label(grid, text=text).grid(row=row, column=col, sticky="w", **kw)
+
+        # Row 0: wavelength + linewidth.
+        label("λ", 0, 0)
+        f0 = ttk.Frame(grid)
+        f0.grid(row=0, column=1, columnspan=3, sticky="w", pady=1)
+        self.wl_entry = ttk.Entry(f0, width=7)
         self.wl_entry.pack(side="left", padx=(4, 2))
-        ttk.Label(grid, text="nm").pack(side="left")
-        ttk.Label(grid, text="Δλ").pack(side="left", padx=(10, 0))
-        self.bw_entry = ttk.Entry(grid, width=5)
+        ttk.Label(f0, text="nm   Δλ").pack(side="left")
+        self.bw_entry = ttk.Entry(f0, width=5)
         self.bw_entry.pack(side="left", padx=(4, 2))
-        ttk.Label(grid, text="nm").pack(side="left")
+        ttk.Label(f0, text="nm").pack(side="left")
         self.set_btn = ttk.Button(grid, text="Set", width=4, command=self.set_filter)
-        self.set_btn.pack(side="left", padx=(8, 0))
+        self.set_btn.grid(row=0, column=5, sticky="e", padx=(4, 0))
         lo, hi, blo, bhi = self.limits
-        ToolTip(self.set_btn, f"Sets the CHROMATUNE filter: center {lo:g}-{hi:g} nm, bandwidth {blo:g}-{bhi:g} nm, "
-                "and reads it back. The power panel follows it.")
-        for e in (self.wl_entry, self.bw_entry):
-            e.bind("<Return>", lambda ev: self.set_btn.invoke())
-            e.bind("<KP_Enter>", lambda ev: self.set_btn.invoke())
+        ToolTip(self.set_btn, f"Sets the CHROMATUNE filter: center {lo:g}-{hi:g} nm, linewidth (bandwidth) "
+                f"{blo:g}-{bhi:g} nm, and reads it back. The power panel follows it.")
+
+        # Row 1: power.
+        label("P", 1, 0)
+        f1 = ttk.Frame(grid)
+        f1.grid(row=1, column=1, columnspan=4, sticky="w", pady=1)
+        self.p_entry = ttk.Entry(f1, width=7)
+        self.p_entry.pack(side="left", padx=(4, 2))
+        ttk.Label(f1, text="mW").pack(side="left")
+        self.pmax_lbl = tk.Label(f1, text="", fg=C.muted)
+        self.pmax_lbl.pack(side="left", padx=(8, 0))
+        self.p_btn = ttk.Button(grid, text="Set", width=4, command=self.set_power)
+        self.p_btn.grid(row=1, column=5, sticky="e", padx=(4, 0))
+        ToolTip(self.p_btn, "Output power setpoint in mW (the front panel's power), read back. The laser "
+                "ignores a setpoint it can't reach: 'max' is what it can give at this wavelength and linewidth.")
+
+        # Row 2: rep rate.
+        label("Rep", 2, 0)
+        self.rate_var = tk.StringVar()
+        self.rate_box = ttk.Combobox(grid, textvariable=self.rate_var, width=22,
+                                     values=[rate_text(r, self.seed) for r in RATIOS if r <= self.max_ratio])
+        self.rate_box.grid(row=2, column=1, columnspan=4, sticky="w", padx=(4, 0), pady=1)
+        self.rate_btn = ttk.Button(grid, text="Set", width=4, command=self.set_rate)
+        self.rate_btn.grid(row=2, column=5, sticky="e", padx=(4, 0))
+        ToolTip(self.rate_btn, f"Repetition rate: the {self.seed:g} MHz seed divided by a whole number (the "
+                "pulse picker ratio). Pick one or type a rate in MHz; the nearest possible rate is set and "
+                "read back, with its period.")
+
+        for e, b in ((self.wl_entry, self.set_btn), (self.bw_entry, self.set_btn),
+                     (self.p_entry, self.p_btn), (self.rate_box, self.rate_btn)):
+            e.bind("<Return>", lambda ev, b=b: b.invoke())
+            e.bind("<KP_Enter>", lambda ev, b=b: b.invoke())
+
+        # Warnings, watchdog, Laser off.
+        bottom = ttk.Frame(body)
+        bottom.pack(fill="x", pady=(4, 0))
+        self.warn_lbl = tk.Label(bottom, text="", fg=C.red, anchor="w", font=("TkDefaultFont", 9, "bold"))
+        self.warn_lbl.pack(side="left")
+        ToolTip(self.warn_lbl, lambda: "The SuperK reports its interlock as not OK (register 0x32 = "
+                f"0x{(getattr(self.link.state, 'interlock_raw', 0) or 0):04X}), so emission can't come on. Check "
+                "the doors, key switch and interlock plug, then reset it on the front panel or in NKT CONTROL.")
+        self.wd_lbl = tk.Label(bottom, text="", fg=C.muted, anchor="w")
+        self.wd_lbl.pack(side="left", padx=(6, 0))
+        ToolTip(self.wd_lbl, "Watchdog: if no program talks to the SuperK for this many seconds (closed, "
+                "crashed, disconnected), the laser turns emission off by itself. 0 = off. While connected, "
+                "this section reads it every 2 s, which keeps it alive.")
+        self.off_btn = ttk.Button(bottom, text="Laser off", command=self.laser_off)
+        self.off_btn.pack(side="right")
+        ToolTip(self.off_btn, "Turns SuperK emission off (for when you are done). The header button only "
+                "opens and closes the shutter while emission is on.")
 
         self.msg = StatusLine(self.hub, "SuperK", self.section)
 
-        self.em_btn = tk.Button(self.section.quick, text="OFF", width=6, padx=4, pady=0, bd=1,
+        self.em_btn = tk.Button(self.section.quick, text="OFF", width=7, padx=4, pady=0, bd=1,
                                 bg=GRAY, fg="white", activebackground=GRAY, activeforeground="white",
                                 disabledforeground="#d0d0d0", font=("TkDefaultFont", 9, "bold"),
-                                command=self.toggle_emission)
+                                command=self.header_click)
         self.em_btn.pack(side="left", padx=(1, 4))
-        ToolTip(self.em_btn, "SuperK emission. Turning it on asks first: the fiber must be on this microscope.")
+        ToolTip(self.em_btn, "The SuperK light at the sample.\n"
+                "OFF (gray): emission off. Click to turn on: emission on with the shutter closed, then the "
+                "shutter opens once it has settled.\n"
+                "ON (green): light out. Click to close the shutter.\n"
+                "CLOSED (yellow): laser on, shutter closed. Click to open it.\n"
+                "Laser off in the section turns emission off.")
 
     def _say(self, text, problem=False):
         self.msg.set(text, "warning" if problem else "info")
@@ -117,86 +205,193 @@ class SuperKPanel:
         else:
             self.link.connect()
 
-    def toggle_emission(self):
-        st = self.link.state
-        if not self.link.connected or st is None or self._busy:
-            return
-        on = not bool(st.emission_on)
-        if on:
-            where = f"the {self.setup}" if self.setup else "this microscope"
-            if not messagebox.askyesno(
-                    "SuperK emission",
-                    f"Turn SuperK emission ON?\n\nThe SuperK fiber must be connected to {where}.",
-                    parent=self.section.winfo_toplevel()):
-                return
-        self._busy = True
+    def _ready(self):
+        return self.link.connected and self.link.state is not None and not self._busy
+
+    def _start(self, what):
+        self._busy = what
         self._changed()
 
-        def ok(state):
-            self._busy = False
-            self._say(f"Emission {'ON' if state.emission_on else 'OFF'}.")
-            self._changed()
+    def _done(self, text=None, problem=False):
+        self._busy = ""
+        if text:
+            self._say(text, problem)
+        self._changed()
 
+    def _fail(self, what):
         def err(e):
-            self._busy = False
-            self._say(f"Could not turn emission {'on' if on else 'off'}: {e}", True)
-            self._changed()
-        self.link.set_emission(on, ok, err)
+            hint = ""
+            st = self.link.state
+            if st is not None and st.interlock_ok is False and "interlock" not in str(e).lower():
+                hint = " Check the interlock."
+            self._done(f"Could not {what}: {e}{hint}", True)
+        return err
 
-    def set_filter(self):
-        if not self.link.connected or self._busy:
+    def header_click(self):
+        if not self._ready():
             return
+        st = self.link.state
+        if not st.emission_on:
+            self.turn_on()
+        elif st.shutter == 0:
+            self._start("opening shutter")
+            self.link.set_shutter(True, lambda s: self._done("Shutter open: SuperK light ON."),
+                                  self._fail("open the shutter"))
+        else:
+            self._start("closing shutter")
+            self.link.set_shutter(False, lambda s: self._done("Shutter closed (emission still on)."),
+                                  self._fail("close the shutter"))
+
+    def turn_on(self):
+        """OFF -> ON: close the shutter, emission on, let it settle, open the shutter."""
+        where = f"the {self.setup}" if self.setup else "this microscope"
+        if not messagebox.askyesno(
+                "SuperK on",
+                f"Turn the SuperK on?\n\nThe SuperK fiber must be connected to {where}.\n\n"
+                "Emission comes on with the shutter closed; the shutter opens once it has settled.",
+                parent=self.section.winfo_toplevel()):
+            return
+        st = self.link.state
+        if st.interlock_ok is False:
+            self._say("The interlock is not OK: check the interlock (doors, key, interlock plug).", True)
+        self._start("closing shutter")
+        self._say("Turning on 1/3: closing the shutter...")
+
+        def emission(_s=None):
+            self._busy = "emission on"
+            self._say("Turning on 2/3: emission on...")
+            self._changed()
+            self.link.set_emission(True, settle, self._fail("turn emission on"))
+
+        def settle(_s):
+            self._busy = "settling"
+            self._say(f"Turning on 3/3: emission on, opening the shutter in {SETTLE_MS / 1000:g} s...")
+            self._changed()
+            self.section.after(SETTLE_MS, open_shutter)
+
+        def open_shutter():
+            if not self.link.connected:
+                self._done("Lost the SuperK link while turning on.", True)
+                return
+            self.link.set_shutter(True, lambda s: self._done("SuperK ON: emission on, shutter open."),
+                                  self._fail("open the shutter"))
+
+        if st.shutter == 0:
+            emission()
+        else:
+            self.link.set_shutter(False, emission, self._fail("close the shutter"))
+
+    def laser_off(self):
+        if not self._ready():
+            return
+        self._start("emission off")
+        self.link.set_emission(False, lambda s: self._done("SuperK emission OFF."), self._fail("turn emission off"))
+
+    def _filter_check(self):
+        if not self._ready():
+            return False
         if self.link.paused:
             self._say("Busy: the calibration sweep is setting the filter.", True)
+            return False
+        return True
+
+    def set_filter(self):
+        if not self._filter_check():
             return
         st = self.link.state
         lo, hi, blo, bhi = self.limits
         try:
             wl = float(self.wl_entry.get()) if self.wl_entry.get().strip() else st.center_nm
             bw = float(self.bw_entry.get()) if self.bw_entry.get().strip() else st.bandwidth_nm
-        except (ValueError, AttributeError):
-            self._say("The wavelength and bandwidth must be numbers.", True)
+        except ValueError:
+            self._say("The wavelength and linewidth must be numbers.", True)
             return
         if not (lo <= wl <= hi):
             self._say(f"The center wavelength must be {lo:g} to {hi:g} nm.", True)
             return
         if not (blo <= bw <= bhi):
-            self._say(f"The bandwidth must be {blo:g} to {bhi:g} nm.", True)
+            self._say(f"The linewidth must be {blo:g} to {bhi:g} nm.", True)
             return
-        self._busy = True
-        self._changed()
+        self._start("setting filter")
+        self.link.set_filter(wl, bw, lambda s: self._done(f"Filter set: {s.center_nm:g} nm, {s.bandwidth_nm:g} nm wide."),
+                             self._fail("set the filter"))
 
-        def ok(state):
-            self._busy = False
-            self._say(f"Filter set: {state.center_nm:g} nm, {state.bandwidth_nm:g} nm wide.")
-            self._changed()
+    def set_power(self):
+        if not self._filter_check():
+            return
+        try:
+            p = float(self.p_entry.get())
+        except ValueError:
+            self._say("The power must be a number in mW.", True)
+            return
+        st = self.link.state
+        if p <= 0:
+            self._say("The power must be larger than 0 mW (the SuperK ignores 0).", True)
+            return
+        if st.est_max_mw is not None and p > st.est_max_mw * 1.001:
+            self._say(f"{p:g} mW is larger than the {st.est_max_mw:.3g} mW the SuperK can give at this setting.", True)
+            return
+        self._start("setting power")
+        self.link.set_power(p, lambda s: self._done(f"Power set: {s.power_setpoint_mw:.4g} mW."),
+                            self._fail("set the power"))
 
-        def err(e):
-            self._busy = False
-            self._say(f"Could not set the filter: {e}", True)
-            self._changed()
-        self.link.set_filter(wl, bw, ok, err)
+    def parse_rate(self, text):
+        """A pulse picker ratio from '39 MHz (25.64 ns)', '39', '500 kHz' or '÷2'."""
+        t = text.strip().lower().replace(",", "")
+        if not t:
+            raise ValueError("empty")
+        if t.startswith("÷") or t.startswith("/"):
+            ratio = int(float(t[1:].split()[0]))
+        else:
+            num = float(t.split()[0].replace("mhz", "").replace("khz", ""))
+            unit = "khz" if "khz" in t.split("(")[0] else "mhz"
+            mhz = num / 1e3 if unit == "khz" else num
+            if mhz <= 0:
+                raise ValueError("rate must be > 0")
+            ratio = max(1, int(round(self.seed / mhz)))
+        if not 1 <= ratio <= self.max_ratio:
+            raise ValueError(f"ratio {ratio} outside 1-{self.max_ratio}")
+        return ratio
+
+    def set_rate(self):
+        if not self._ready():
+            return
+        try:
+            ratio = self.parse_rate(self.rate_var.get())
+        except (ValueError, IndexError):
+            lo = self.seed / self.max_ratio
+            self._say(f"The rep rate must be {lo * 1e3:.3g} kHz to {self.seed:g} MHz (pick one from the list).", True)
+            return
+        self._start("setting rep rate")
+
+        def ok(s):
+            self.rate_var.set(rate_text(s.picker_ratio, self.seed))
+            self._done(f"Rep rate set: {rate_text(s.picker_ratio, self.seed)}, pulse picker ÷{s.picker_ratio}.")
+        self.link.set_picker_ratio(ratio, ok, self._fail("set the rep rate"))
 
     # -- display -------------------------------------------------------------
     def _changed(self):
         link, st = self.link, self.link.state
-        on = link.connected
+        on = link.connected and st is not None
         status = link.status
-        ready = on and not self._busy and not link.paused
-        self.set_btn.configure(state="normal" if ready else "disabled")
+        ready = on and not self._busy
+        for b in (self.set_btn, self.p_btn):
+            b.configure(state="normal" if (ready and not link.paused) else "disabled")
+        self.rate_btn.configure(state="normal" if ready else "disabled")
+        self.off_btn.configure(state="normal" if (ready and st.emission_on) else "disabled")
 
         # Connection controls (behind the ⚙; shown by themselves while not connected).
-        if not on and not self.section._settings_shown:
+        if not link.connected and not self.section._settings_shown:
             self._auto_gear = True
             self.section.show_settings(True)
-        elif on and self._auto_gear:
+        elif link.connected and self._auto_gear:
             self._auto_gear = False
             self.section.show_settings(False)
         waiting = status in ("checking", "connecting", "requesting")
         self.connect_btn.configure(text="Request control" if status == "held" else "Connect",
-                                   state="disabled" if (on or waiting) else "normal")
+                                   state="disabled" if (link.connected or waiting) else "normal")
         self.disconnect_btn.configure(text="Cancel" if status in ("checking", "requesting") else "Disconnect",
-                                      state="normal" if (on or waiting or status == "error") else "disabled")
+                                      state="normal" if (link.connected or waiting or status == "error") else "disabled")
         dot = {"connected": GREEN, "error": RED, "held": ORANGE}.get(status, GRAY)
         self.conn_dot.itemconfigure(self._dot, fill=dot)
         self.conn_var.set({
@@ -218,38 +413,55 @@ class SuperKPanel:
             else:
                 self.peer_lbl.config(text="")
 
-        # Emission toggle.
-        em = st.emission_on if (on and st is not None) else None
-        if not on:
-            self._paint_em("OFF", GRAY, "disabled")
-        elif em is None:
-            self._paint_em("?", ORANGE, "disabled")
+        # Header button: the light at the sample.
+        word, color = self._light(st if on else None)
+        if self._busy:
+            self._paint_em("...", color, "disabled")
         else:
-            self._paint_em("ON" if em else "OFF", GREEN if em else GRAY,
-                           "disabled" if self._busy else "normal")
+            self._paint_em(word, color, "normal" if (on and word != "?") else "disabled")
 
-        # Readout, chip, header summary.
-        if on and st is not None:
+        if on:
             self.wl_read.config(text=f"{st.center_nm:g} nm")
             info = f"Δλ {st.bandwidth_nm:g} nm"
             if st.photodiode_mw is not None:
-                info += f" · {st.photodiode_mw:.3g} mW"
+                info += f" · {st.photodiode_mw:.3g} mW out"
             if st.moving:
                 info += " · moving"
             if link.paused:
                 info += " · sweep"
             self.info_read.config(text=info)
-            if not self._filled:  # first reading fills the boxes
+            self.pmax_lbl.config(text=(f"set {st.power_setpoint_mw:.4g}" if st.power_setpoint_mw is not None else "")
+                                 + (f" · max {st.est_max_mw:.3g}" if st.est_max_mw is not None else ""))
+            if not self._filled:  # the first reading fills the boxes
                 self._filled = True
-                for e, v in ((self.wl_entry, st.center_nm), (self.bw_entry, st.bandwidth_nm)):
-                    if not e.get().strip():
-                        e.insert(0, f"{v:g}")
-            word = "ON" if em else ("OFF" if em is False else "?")
-            self.section.set_summary(f"{st.center_nm:g} nm {word}")
-            self.set_status(f"{st.center_nm:g} nm {word}", GREEN if em else (GRAY if em is False else ORANGE))
+                for e, v in ((self.wl_entry, st.center_nm), (self.bw_entry, st.bandwidth_nm),
+                             (self.p_entry, st.power_setpoint_mw)):
+                    if v is not None and not e.get().strip():
+                        e.insert(0, f"{v:.4g}")
+                if st.picker_ratio:
+                    self.rate_var.set(rate_text(st.picker_ratio, self.seed))
+            # Interlock warning, watchdog.
+            if st.interlock_ok is False:
+                self.warn_lbl.config(text="⚠ Check interlock")
+                if not self._warned_interlock:
+                    self._warned_interlock = True
+                    self._say("Check the SuperK interlock: it is not OK, so emission can't come on.", True)
+            else:
+                self.warn_lbl.config(text="")
+                self._warned_interlock = False
+            wd = st.watchdog_s
+            self.wd_lbl.config(text="Watchdog off" if wd == 0 else (f"Watchdog {wd} s" if wd is not None else ""))
+            summary = f"{st.center_nm:g} nm {word}"
+            self.section.set_summary(summary)
+            chip_color = ORANGE if st.interlock_ok is False and not st.emission_on else color
+            self.set_status(summary if st.interlock_ok is not False or st.emission_on else "check interlock",
+                            chip_color)
         else:
             self.wl_read.config(text="—")
             self.info_read.config(text="")
+            self.pmax_lbl.config(text="")
+            self.warn_lbl.config(text="")
+            self.wd_lbl.config(text="")
             text = {"held": f"in use by {link.held_by}", "error": "not connected"}.get(status, "")
             text = text or self.conn_var.get().lower()
             self.section.set_summary(text)
@@ -257,5 +469,23 @@ class SuperKPanel:
             if status == "error" and link.error:
                 self._say(f"Could not connect: {link.error}", True)
 
+    @staticmethod
+    def _light(st):
+        """(word, color) for the header button."""
+        if st is None:
+            return "OFF", GRAY
+        if st.emission_on is None:
+            return "?", ORANGE
+        if not st.emission_on:
+            return "OFF", GRAY
+        if st.shutter == 0:
+            return "CLOSED", YELLOW
+        if st.shutter == 1:
+            return "ON", GREEN
+        if st.shutter == 2:
+            return "AUTO", GREEN
+        return "ON ?", ORANGE
+
     def _paint_em(self, text, color, state):
-        self.em_btn.configure(text=text, bg=color, activebackground=color, state=state)
+        fg = "black" if color == YELLOW else "white"
+        self.em_btn.configure(text=text, bg=color, activebackground=color, fg=fg, activeforeground=fg, state=state)

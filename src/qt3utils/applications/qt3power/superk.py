@@ -133,6 +133,21 @@ class SuperKFilterState:
     emission_on: Optional[bool]
     power_mode: Optional[str]
     watchdog_s: Optional[int]
+    # Added for QT3 Microscope's SuperK section (2026-12-02); None if not read.
+    shutter: Optional[int] = None  # filter reg 0x30: 0 closed, 1 open, 2 auto
+    picker_ratio: Optional[int] = None  # main reg 0x34: rep rate = seed / ratio
+    interlock_raw: Optional[int] = None  # main reg 0x32: LSB state (2 = OK), MSB source
+
+    @property
+    def rep_rate_mhz(self) -> Optional[float]:
+        return SEED_REP_RATE_MHZ / self.picker_ratio if self.picker_ratio else None
+
+    @property
+    def interlock_ok(self) -> Optional[bool]:
+        """True when the interlock is closed and reset (LSB 2); False when open or waiting for a reset."""
+        if self.interlock_raw is None:
+            return None
+        return (self.interlock_raw & 0xFF) == 2
 
 
 class SuperKFilterControl:
@@ -160,6 +175,18 @@ class SuperKFilterControl:
 
     def set_filter(self, center_nm: float, bandwidth_nm: float, power_mw: Optional[float]):
         return _NKT_THREAD.submit(self._set_filter, center_nm, bandwidth_nm, power_mw)
+
+    def set_shutter(self, open_: bool):
+        """Open or close the CHROMATUNE output shutter (filter reg 0x30: 1 open, 0 closed)."""
+        return _NKT_THREAD.submit(self._set_shutter, bool(open_))
+
+    def set_power(self, power_mw: float):
+        """The filter output power setpoint in mW (the front panel's power), read back."""
+        return _NKT_THREAD.submit(self._set_power, float(power_mw))
+
+    def set_picker_ratio(self, ratio: int):
+        """Pulse picker ratio (main reg 0x34): rep rate = seed rate / ratio, read back."""
+        return _NKT_THREAD.submit(self._set_picker_ratio, int(ratio))
 
     def set_emission(self, on: bool):
         """Emission on or off (main module reg 0x30: 3 = on, 0 = off, as qt3chromatune). Used only by
@@ -230,6 +257,9 @@ class SuperKFilterControl:
         emission = self._read("registerReadU8", MAIN_MODULE, 0x30, -1)
         mode = self._read("registerReadU8", FILTER_MODULE, 0x31, -1)
         watchdog = self._read("registerReadU8", MAIN_MODULE, 0x36, -1)
+        shutter = self._read("registerReadU8", FILTER_MODULE, 0x30, -1)
+        ratio = self._read("registerReadU16", MAIN_MODULE, 0x34, -1)
+        interlock = self._read("registerReadU16", MAIN_MODULE, 0x32, -1)
         return SuperKFilterState(
             center_nm=center / 10.0,
             bandwidth_nm=bw / 10.0,
@@ -240,6 +270,9 @@ class SuperKFilterControl:
             emission_on=None if emission is None else emission == 3,
             power_mode=None if mode is None else FILTER_POWER_MODES.get(mode, str(mode)),
             watchdog_s=watchdog,
+            shutter=shutter,
+            picker_ratio=ratio,
+            interlock_raw=interlock,
         )
 
     def _set_emission(self, on: bool) -> SuperKFilterState:
@@ -254,8 +287,47 @@ class SuperKFilterControl:
             if state.emission_on == on or time.monotonic() > deadline:
                 break
         if state.emission_on != on:
-            raise RuntimeError(f"The SuperK did not turn emission {'on' if on else 'off'} "
-                               "(interlock open, or the key switch off?).")
+            hint = " Check the interlock." if (on and state.interlock_ok is False) else \
+                " (interlock open, or the key switch off?)"
+            raise RuntimeError(f"The SuperK did not turn emission {'on' if on else 'off'}.{hint}")
+        return state
+
+    def _set_shutter(self, open_: bool) -> SuperKFilterState:
+        if not self.is_open:
+            raise RuntimeError("SuperK link is not open.")
+        self._write("registerWriteU8", FILTER_MODULE, 0x30, 1 if open_ else 0, -1)
+        deadline = time.monotonic() + 3.0
+        while True:
+            time.sleep(0.15)
+            state = self._read_state()
+            if state.shutter == (1 if open_ else 0) or time.monotonic() > deadline:
+                break
+        if state.shutter != (1 if open_ else 0):
+            raise RuntimeError(f"The shutter did not {'open' if open_ else 'close'} (it reads {state.shutter}).")
+        return state
+
+    def _set_power(self, power_mw: float) -> SuperKFilterState:
+        if not self.is_open:
+            raise RuntimeError("SuperK link is not open.")
+        self._write("registerWriteU32", FILTER_MODULE, 0x32, int(round(power_mw * 1e6)), 4)
+        time.sleep(0.05)
+        state = self._read_state()
+        if state.power_setpoint_mw is None or abs(state.power_setpoint_mw - power_mw) > max(1e-5, 0.001 * power_mw):
+            raise RuntimeError(f"The SuperK kept {state.power_setpoint_mw} mW after being set to {power_mw:.6g} mW "
+                               "(outside its allowed range?).")
+        return state
+
+    def _set_picker_ratio(self, ratio: int) -> SuperKFilterState:
+        if not self.is_open:
+            raise RuntimeError("SuperK link is not open.")
+        if ratio < 1:
+            raise ValueError("pulse picker ratio must be 1 or more")
+        self._write("registerWriteU16", MAIN_MODULE, 0x34, ratio, -1)
+        time.sleep(0.1)
+        state = self._read_state()
+        if state.picker_ratio != ratio:
+            raise RuntimeError(f"The SuperK kept pulse picker ratio {state.picker_ratio} after being set to {ratio} "
+                               "(no pulse picker, or not allowed?).")
         return state
 
     def _set_filter(self, center_nm: float, bandwidth_nm: float, power_mw: Optional[float]) -> SuperKFilterState:
@@ -288,7 +360,8 @@ class SimulatedSuperKFilterControl(SuperKFilterControl):
 
     def __init__(self, connection: Optional[dict] = None) -> None:
         super().__init__(connection)
-        self._s = SuperKFilterState(700.0, 10.0, 1.0, 8.0, 1.0, False, True, "Active", 0)
+        self._s = SuperKFilterState(700.0, 10.0, 1.0, 8.0, 1.0, False, False, "Active", 10,
+                                    shutter=0, picker_ratio=1, interlock_raw=2)
         self._move_until = 0.0
 
     def _open(self) -> SuperKFilterState:
@@ -306,7 +379,20 @@ class SimulatedSuperKFilterControl(SuperKFilterControl):
         return dataclasses.replace(self._s)
 
     def _set_emission(self, on):
+        time.sleep(1.0)  # ramps up
         self._s.emission_on = bool(on)
+        return self._read_state()
+
+    def _set_shutter(self, open_):
+        self._s.shutter = 1 if open_ else 0
+        return self._read_state()
+
+    def _set_power(self, power_mw):
+        self._s.power_setpoint_mw = self._s.photodiode_mw = power_mw
+        return self._read_state()
+
+    def _set_picker_ratio(self, ratio):
+        self._s.picker_ratio = int(ratio)
         return self._read_state()
 
     def _set_filter(self, center_nm, bandwidth_nm, power_mw):
