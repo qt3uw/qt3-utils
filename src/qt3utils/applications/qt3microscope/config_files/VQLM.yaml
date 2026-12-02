@@ -55,15 +55,42 @@ QT3MICROSCOPE:
     # scope shows a "is the SPCM on?" warning.
     scope: {daq_name: Dev1, signal_terminal: PFI0, signal_counter: ctr2, clock_rate: 100000,
             clock_terminal: "", read_write_timeout: 10, sample_time: 0.01, warn_zero_counts: true}
-    # Photodetector(s) on the NI DAQ. v_to_mw is a polynomial in volts,
-    # highest power first; this is the VQLM qt3power quadratic.
+    # Power at objective: one PDA100A2 behind a beam sampler, read in
+    # hardware-timed bursts and converted with qt3power calibrations (files in
+    # ~/.qt3utils/qt3power_calibrations). It sees the 532 nm laser with M5 up
+    # and the SuperK with M5 down, so its "Laser" setting follows M5 and the
+    # newest calibration for that laser and gain loads by itself. The VQLM has
+    # no optics model: a calibration measures the whole path at the objective.
+    # uncalibrated_v_to_mw: the old VQLM qt3power quadratic (mW from volts,
+    # highest power first), used for 532 nm until it has a calibration.
     power:
+      model: qt3power
       device: Dev1
-      interval_ms: 200
-      samples: 10
+      interval_ms: 300
+      burst_samples: 5000
+      burst_rate_hz: 99991.0
       auto_start: true
+      optics:
+        slots:
+          Laser: {options: [532nm, SuperK], default: 532nm}
+        detectors:
+          PDA100A2: {modes: {}}
       detectors:
-        - {name: PDA100A2, channel: ai4, label: "Excitation", v_to_mw: [7.5461e-4, 0.64023, -8.3511e-3]}
+        - name: PDA100A2
+          channel: ai4
+          label: "PDA100A2"
+          laser: {slot: Laser, mirror: M5, up: 532nm, down: SuperK}
+          fixed_wavelength_nm: {532nm: 532}
+          # Calibrate turns this laser off with the Laser (QICK-DAWG) panel for its dark reading.
+          dark_laser: 532nm
+          uncalibrated_v_to_mw: {532nm: [7.5461e-4, 0.64023, -8.3511e-3]}
+          # While it sees the SuperK, its wavelength and linewidth come from the
+          # SuperK link (the panel's SuperK Connect button).
+          superk: SuperK
+      # The SuperK CHROMATUNE (the same laser as the TQLM's; its fiber output
+      # moves between the microscopes). host_ip: this PC's address on the
+      # laser's network (NOT YET KNOWN for the VQLM; the TQLM's is 3.3.44.52).
+      superk_connection: {host_ip: "3.3.44.52", laser_ip: "3.3.44.56"}
     # Stage drawer (formerly qdlmove; values from qdlmove_base.yaml).
     # Each axis builds its positioner from import_path/class_name/configure.
     # step: starting step size (µm) for arrow-key stepping.

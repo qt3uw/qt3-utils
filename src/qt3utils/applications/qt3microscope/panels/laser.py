@@ -91,7 +91,9 @@ class LaserPanel:
         self.set_status = set_status or (lambda value, color, color2=None: None)
         self._busy = False
         self._closing = False
+        self._after_switch = None  # callback(ok, error) for switch() (power Calibrate's dark)
         self._build(section.body)
+        hub.laser = self  # power Calibrate turns the laser off for its dark reading
         hub.on_close(self.close)
         self._submit("connect", self.client.connect)
         section.after(self.health_check_ms, self._health_tick)
@@ -174,6 +176,19 @@ class LaserPanel:
     def laser_off(self):
         self._submit("laser_off", self.client.laser_off)
 
+    @property
+    def laser_state(self):
+        """True (on), False (off) or None (unknown or not connected)."""
+        return self.client.laser_state if self.client.connected else None
+
+    def switch(self, on, then):
+        """Turn the laser on or off for another panel; then(ok, error_text) when done."""
+        if self._busy or self._closing:
+            then(False, "the laser panel is busy")
+            return
+        self._after_switch = then
+        self._submit("laser_on" if on else "laser_off", self.client.laser_on if on else self.client.laser_off)
+
     def reconnect(self):
         self._submit("connect", self.client.connect)
 
@@ -201,6 +216,10 @@ class LaserPanel:
     def _done(self, name, ok, result, quiet):
         if self._closing:
             return
+        then, self._after_switch = (self._after_switch, None) if name in ("laser_on", "laser_off") \
+            else (None, self._after_switch)
+        if then is not None:
+            self.section.after(1, lambda: then(ok, None if ok else str(result)))
         if not quiet:
             self._set_busy(False)
         stamp = time.strftime("%H:%M:%S")

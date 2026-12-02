@@ -90,6 +90,7 @@ class FlippersPanel:
                 logger.warning("flippers auto %s: unknown mirror name (%s)", mode, e)
         self._build(section.body)
         self._update_states()
+        hub.flippers = self  # other panels (power) ask for mirror positions
         hub.on_close(self.close)
         if cfg.get("auto_connect", True):
             self.connect()
@@ -147,6 +148,16 @@ class FlippersPanel:
 
     def _connected(self):
         return self.controller is not None and self.controller.connected
+
+    def is_up(self, name):
+        """True (up), False (down) or None (not connected, busy or unknown mirror)."""
+        if self._busy or not self._connected():
+            return None
+        try:
+            level = self.controller.levels[list(self.cfg.flipper_names).index(name)]
+        except (ValueError, IndexError):
+            return None
+        return None if level is None else bool(level)
 
     def _update_states(self):
         c, busy = self._connected(), self._busy
