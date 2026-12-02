@@ -342,7 +342,10 @@ class CalibratedPowerPanel:
             status, text = self.cal.calibration_status(self.cals[name], self.cal_paths[name], False,
                                                        self.path_model.installed, self.gains.get(name), library)
             if self._fallback(name) is not None:
-                text = f"Not calibrated for {self.laser_of(name)} yet: using the old polynomial"
+                others = [o for s, o in sorted(self.path_model.installed.items())
+                          if s != (self.laser_cfg.get(name) or {}).get("slot")]
+                what = ", ".join([self.laser_of(name)] + others) if others else self.laser_of(name)
+                text = f"Not calibrated for {what} yet: using the old polynomial"
             if r.get("laser_lbl") is not None:
                 r["laser_lbl"].config(text=self.laser_of(name) or "")
             r["status"].config(text=text, fg=getattr(C, STATUS_COLOR_KEYS.get(status, "muted")))

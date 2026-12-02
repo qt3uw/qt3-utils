@@ -72,9 +72,15 @@ def _optic_table(optic: str) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     return columns["wavelength_nm"], columns
 
 
+def has_curve(optic: str) -> bool:
+    return optic != NO_OPTIC and (OPTICS_DIR / f"{optic}.csv").exists()
+
+
 def optic_fraction(optic: str, mode: str, polarization: str, wavelength_nm: float) -> float:
-    """Fraction (0-1) of light reflected or transmitted by the optic."""
-    if optic == NO_OPTIC:
+    """Fraction (0-1) of light reflected or transmitted by the optic.
+
+    An optic with no curve file counts as 1 (calibrate with it installed instead)."""
+    if optic == NO_OPTIC or not has_curve(optic):
         return 1.0
     if mode not in ("reflect", "transmit"):
         raise ValueError(f"mode must be 'reflect' or 'transmit', not {mode!r}")
@@ -84,7 +90,7 @@ def optic_fraction(optic: str, mode: str, polarization: str, wavelength_nm: floa
 
 
 def optic_range(optic: str) -> Optional[Tuple[float, float]]:
-    if optic == NO_OPTIC:
+    if optic == NO_OPTIC or not has_curve(optic):
         return None
     wl, _ = _optic_table(optic)
     return float(wl[0]), float(wl[-1])
@@ -165,6 +171,9 @@ class PathModel:
             optic = installed.get(slot, NO_OPTIC)
             if optic == NO_OPTIC:
                 lines.append(f"{slot}: none")
+                continue
+            if not has_curve(optic):
+                lines.append(f"{slot}: {optic} {mode} (no curve file, counted as 100%)")
                 continue
             frac = float(np.mean([optic_fraction(optic, mode, pol, w) for w in band_wavelengths(wavelength_nm, linewidth_nm)]))
             lines.append(f"{slot}: {optic} {mode} ({pol}) {frac * 100:.1f}%")
