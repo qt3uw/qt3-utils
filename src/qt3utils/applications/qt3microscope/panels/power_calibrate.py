@@ -1,5 +1,5 @@
 """
-Calibrate window for the power panel (power at objective, qt3power model).
+Power calibration tab for the power panel (power at objective, qt3power model).
 
 Calibrates one photodiode against a Thorlabs PM100D power meter (S121C sensor)
 placed at the objective, on either setup:
@@ -32,6 +32,8 @@ from qt3utils.applications.qt3microscope.widgets import ToolTip
 
 logger = logging.getLogger(__name__)
 
+TAB_TEXT = "  Power calibration  "
+
 READ_BURSTS = 10  # photodiode bursts averaged per point
 METER_POLL_MS = 200
 SETTLE_MIN_S = 1.0  # after a power change, wait at least this long
@@ -43,15 +45,55 @@ METER_DARK_WARN_MW = 0.02
 METER_WL_TOLERANCE_NM = 0.6
 
 
-class CalibrateWindow:
+class _Label(ttk.Label):
+    """ttk.Label (themed background in light and dark) that also takes tk's fg=."""
+
+    def __init__(self, parent, **kw):
+        if "fg" in kw:
+            kw["foreground"] = kw.pop("fg")
+        super().__init__(parent, **kw)
+
+    def configure(self, cnf=None, **kw):
+        if "fg" in kw:
+            kw["foreground"] = kw.pop("fg")
+        return super().configure(cnf, **kw)
+
+    config = configure
+
+    def cget(self, key):
+        return str(super().cget("foreground" if key == "fg" else key))
+
+
+class CalibrateTab:
+    """Closable tab after XYZ Optimization (a window of its own when there is no tab bar)."""
+
     def __init__(self, panel):
         self.panel = panel
         self.cal = panel.cal
         root = panel.section.body.winfo_toplevel()
-        self.win = tk.Toplevel(root)
-        self.win.title("Calibrate power at the objective")
-        self.win.configure(bg=C.bg)
-        self.win.protocol("WM_DELETE_WINDOW", self.close)
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        hub = getattr(panel, "hub", None)
+        self.notebook = getattr(hub, "notebook", None)
+        if self.notebook is not None:
+            self.win = ttk.Frame(self.notebook)
+            pages = getattr(hub, "tab_pages", {}) or {}
+            after = pages.get("XYZ Optimization") or pages.get("Line scan")
+            index = "end"
+            if after is not None:
+                try:
+                    i = self.notebook.index(after) + 1
+                    if i < self.notebook.index("end"):
+                        index = i
+                except tk.TclError:
+                    pass
+            self.notebook.insert(index, self.win, text=TAB_TEXT)
+            self.notebook.select(self.win)
+            self._middle = self.notebook.bind("<Button-2>", self._middle_click, add="+")
+        else:
+            self.win = tk.Toplevel(root)
+            self.win.title("Power calibration")
+            self.win.configure(bg=C.bg)
+            self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.meter = None
         self.points = None  # DetectorCalibration being built
         self.key = None  # (detector, optics label, gain) the points belong to
@@ -86,9 +128,37 @@ class CalibrateWindow:
         return f"{name}, {optics}, " + (f"{gain} dB" if gain is not None else "gain not set")
 
     # -- GUI -----------------------------------------------------------------
+    def px(self, v):
+        return int(round(v * self.scale))
+
+    def _middle_click(self, event):
+        """Middle-click on the tab closes it, as in a web browser."""
+        try:
+            index = self.notebook.index(f"@{event.x},{event.y}")
+            if self.notebook.tabs()[index] == str(self.win):
+                self.close()
+        except (tk.TclError, IndexError):
+            pass
+
     def _build(self):
         pad = {"padx": 10, "pady": 4}
-        top = ttk.Frame(self.win)
+        head = ttk.Frame(self.win)
+        head.pack(fill="x", padx=10, pady=(8, 2))
+        _Label(head, text="Calibrate power at the objective", font=("TkDefaultFont", 11, "bold")).pack(side="left")
+        close_btn = ttk.Button(head, text="Close tab", command=self.close)
+        close_btn.pack(side="right")
+        ToolTip(close_btn, "Closes this tab (also: middle-click the tab). Calibrate in the power section opens it again.")
+        ttk.Separator(self.win).pack(fill="x", padx=10, pady=(2, 4))
+
+        body = ttk.Frame(self.win)
+        body.pack(fill="both", expand=True)
+        left = ttk.Frame(body)
+        left.pack(side="left", fill="y", padx=(0, 4))
+        right = ttk.Frame(body)
+        right.pack(side="left", fill="both", expand=True)
+        self._left = left
+
+        top = ttk.Frame(left)
         top.pack(fill="x", **pad)
         ttk.Label(top, text="Detector").pack(side="left")
         names = [d["name"] for d in self.panel.detectors]
@@ -98,10 +168,10 @@ class CalibrateWindow:
         det_box.bind("<<ComboboxSelected>>", lambda _e: self._pick_detector())
         if len(names) == 1:
             det_box.configure(state="disabled")
-        self.lbl_setup = tk.Label(top, text="", fg=C.text, justify="left", anchor="w")
-        self.lbl_setup.pack(side="left", fill="x")
+        self.lbl_setup = _Label(left, text="", justify="left", anchor="w", wraplength=self.px(380))
+        self.lbl_setup.pack(fill="x", padx=10, pady=(0, 4))
 
-        wl_row = ttk.Frame(self.win)
+        wl_row = ttk.Frame(left)
         wl_row.pack(fill="x", **pad)
         ttk.Label(wl_row, text="Wavelength (nm)").pack(side="left")
         self.ent_wl = ttk.Entry(wl_row, width=8)
@@ -109,29 +179,29 @@ class CalibrateWindow:
         self.ent_wl.bind("<Return>", lambda _e: self._typed_wavelength())
         self.ent_wl.bind("<KP_Enter>", lambda _e: self._typed_wavelength())
         self.ent_wl.bind("<FocusOut>", lambda _e: self._typed_wavelength())
-        self.lbl_wl = tk.Label(wl_row, text="", fg=C.muted)
+        self.lbl_wl = _Label(wl_row, text="", fg=C.muted)
         self.lbl_wl.pack(side="left", padx=4)
         ToolTip(self.ent_wl, "The power panel's wavelength for this detector (the same box). "
                              "The meter is set to it automatically.")
 
-        meter = ttk.LabelFrame(self.win, text="Power meter (PM100D, USB)")
+        meter = ttk.LabelFrame(left, text="Power meter (PM100D, USB)")
         meter.pack(fill="x", **pad)
         mrow = ttk.Frame(meter)
         mrow.pack(fill="x", padx=6, pady=4)
         self.btn_meter = ttk.Button(mrow, text="Connect", command=self.toggle_meter)
         self.btn_meter.pack(side="left")
-        self.lbl_meter_status = tk.Label(mrow, text="not connected", fg=C.muted)
+        self.lbl_meter_status = _Label(mrow, text="not connected", fg=C.muted)
         self.lbl_meter_status.pack(side="left", padx=6)
-        self.lbl_meter = tk.Label(mrow, text="--", font=("TkDefaultFont", 14, "bold"), fg=C.reading)
-        self.lbl_meter.pack(side="right")
+        self.lbl_meter = _Label(mrow, text="--", font=("TkDefaultFont", 14, "bold"), fg=C.reading)
+        self.lbl_meter.pack(side="right", padx=(12, 0))
 
-        dark = ttk.LabelFrame(self.win, text="Dark (once per laser and gain)")
+        dark = ttk.LabelFrame(left, text="Dark (once per laser and gain)")
         dark.pack(fill="x", **pad)
         drow = ttk.Frame(dark)
         drow.pack(fill="x", padx=6, pady=4)
         self.btn_dark = ttk.Button(drow, text="Measure Dark", command=self.measure_dark)
         self.btn_dark.pack(side="left")
-        self.lbl_dark = tk.Label(drow, text="not measured", fg=C.muted, justify="left")
+        self.lbl_dark = _Label(drow, text="not measured", fg=C.muted, justify="left", wraplength=self.px(330))
         self.lbl_dark.pack(side="left", padx=6)
         ToolTip(self.btn_dark, lambda: (
             "Turns the laser off with the laser panel, reads the dark (photodiode and meter), and turns it "
@@ -139,9 +209,9 @@ class CalibrateWindow:
             "Laser off or blocked before the beam sampler, room lights as during use (not the sensor "
             "covered). Waits for the meter to settle."))
 
-        pts = ttk.LabelFrame(self.win, text="Points")
-        pts.pack(fill="both", expand=True, **pad)
-        self.lbl_hint = tk.Label(pts, text="", fg=C.muted, justify="left", anchor="w")
+        pts = ttk.LabelFrame(right, text="Points")
+        pts.pack(fill="both", expand=True, padx=(4, 10), pady=4)
+        self.lbl_hint = _Label(pts, text="", fg=C.muted, justify="left", anchor="w", wraplength=self.px(560))
         self.lbl_hint.pack(fill="x", padx=6, pady=(4, 0))
         add = ttk.Frame(pts)
         add.pack(fill="x", padx=6, pady=4)
@@ -150,32 +220,38 @@ class CalibrateWindow:
         self.ent_power.pack(side="left", padx=4)
         self.ent_power.bind("<Return>", lambda _e: self.add_point())
         ToolTip(self.ent_power, "Leave empty to use the power meter (it waits for the meter to settle).")
-        self.btn_add = tk.Button(add, text="Read + Add", bg=C.go, fg="white", command=self.add_point)
+        self.btn_add = tk.Button(add, text="Read + Add", bg=C.go, fg="white", activebackground=C.go,
+                                 activeforeground="white", disabledforeground=C.faint, command=self.add_point)
         self.btn_add.pack(side="left", padx=4)
         self.btn_delete = ttk.Button(add, text="Delete Selected", command=self.delete_selected)
         self.btn_delete.pack(side="left", padx=4)
-        self.lbl_last = tk.Label(add, text="", fg=C.muted)
+        self.lbl_last = _Label(add, text="", fg=C.muted)
         self.lbl_last.pack(side="left", padx=6)
 
         cols = ("power", "voltage", "k")
-        self.tree = ttk.Treeview(pts, columns=cols, show="tree headings", height=10)
+        tree_box = ttk.Frame(pts)
+        tree_box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.tree = ttk.Treeview(tree_box, columns=cols, show="tree headings", height=10)
         self.tree.heading("#0", text="Wavelength / fit")
-        self.tree.column("#0", width=280, anchor="w")
+        self.tree.column("#0", width=self.px(280), minwidth=self.px(160), anchor="w")
         for c, title, w in zip(cols, ("Power (mW)", "Voltage (V)", "Slope (V/mW)"), (100, 100, 110)):
             self.tree.heading(c, text=title)
-            self.tree.column(c, width=w, anchor="center")
-        self.tree.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+            self.tree.column(c, width=self.px(w), minwidth=self.px(70), anchor="center")
+        scroll = ttk.Scrollbar(tree_box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
 
         if self.panel.superk is not None:
             self._build_sweep()
 
-        bottom = ttk.Frame(self.win)
-        bottom.pack(fill="x", padx=10, pady=(0, 8))
-        self.btn_save = tk.Button(bottom, text="Save", width=8, command=self.save)
+        bottom = ttk.Frame(pts)
+        bottom.pack(fill="x", padx=6, pady=(0, 6))
+        self.btn_save = ttk.Button(bottom, text="Save", width=8, command=self.save)
         self.btn_save.pack(side="right")
         self.btn_new = ttk.Button(bottom, text="New (clear points)", command=self.new_points)
         self.btn_new.pack(side="right", padx=6)
-        self.lbl_status = tk.Label(bottom, text="", fg=C.muted, anchor="w", justify="left")
+        self.lbl_status = _Label(bottom, text="", fg=C.muted, anchor="w", justify="left")
         self.lbl_status.pack(side="left", fill="x")
 
     # -- detector and points ---------------------------------------------------
@@ -631,7 +707,7 @@ class CalibrateWindow:
     # -- automatic SuperK sweep ---------------------------------------------------------
     def _build_sweep(self):
         settings = self.cal.load_settings()
-        frm = ttk.LabelFrame(self.win, text="Automatic sweep (SuperK + power meter)")
+        frm = ttk.LabelFrame(self._left, text="Automatic sweep (SuperK + power meter)")
         frm.pack(fill="x", padx=10, pady=4)
         r1 = ttk.Frame(frm)
         r1.pack(fill="x", padx=6, pady=(4, 2))
@@ -639,34 +715,42 @@ class CalibrateWindow:
         self.ent_sweep_wl = ttk.Entry(r1, width=22)
         self.ent_sweep_wl.insert(0, settings.get("sweep_wavelengths", "450-1000:5"))
         self.ent_sweep_wl.pack(side="left", padx=4)
-        ttk.Label(r1, text="Powers (x max)").pack(side="left", padx=(6, 0))
-        self.ent_sweep_p = ttk.Entry(r1, width=12)
+        r1b = ttk.Frame(frm)
+        r1b.pack(fill="x", padx=6, pady=2)
+        ttk.Label(r1b, text="Powers (x max)").pack(side="left")
+        self.ent_sweep_p = ttk.Entry(r1b, width=14)
         self.ent_sweep_p.insert(0, settings.get("sweep_powers", "1, 0.5, 0.15")
                                 if settings.get("sweep_fractions", True) else "1, 0.5, 0.15")
         self.ent_sweep_p.pack(side="left", padx=4)
+        ToolTip(r1b, "Powers: SuperK power setpoints as fractions of the maximum it reports for that wavelength "
+                     "and bandwidth (1, 0.5, 0.15 = max, half, about 1/7).")
         ToolTip(r1, "Wavelengths: values and ranges, e.g. 500-750:25, 800, 980 (ranges include both ends).\n"
                     "Powers: SuperK power setpoints as fractions of the maximum it reports for that wavelength "
                     "and bandwidth (1, 0.5, 0.15 = max, half, about 1/7).")
         r2 = ttk.Frame(frm)
-        r2.pack(fill="x", padx=6, pady=(2, 4))
+        r2.pack(fill="x", padx=6, pady=2)
         ttk.Label(r2, text="Bandwidth (nm)").pack(side="left")
         self.ent_sweep_bw = ttk.Entry(r2, width=6)
         self.ent_sweep_bw.insert(0, f"{settings.get('qt3microscope_sweep_bandwidth_nm', 10):g}")
         self.ent_sweep_bw.pack(side="left", padx=4)
-        ttk.Label(r2, text="Settle within (%)").pack(side="left", padx=(6, 0))
+        ttk.Label(r2, text="Settle within (%)").pack(side="left", padx=(10, 0))
         self.ent_settle = ttk.Entry(r2, width=5)
         self.ent_settle.insert(0, f"{settings.get('sweep_settle_pct', 1):g}")
         self.ent_settle.pack(side="left", padx=4)
-        self.btn_sweep = tk.Button(r2, text="Start Sweep", bg=C.go, fg="white", command=self.start_sweep)
-        self.btn_sweep.pack(side="left", padx=(10, 4))
-        self.btn_sweep_stop = tk.Button(r2, text="Stop", bg=C.stop, fg="white",
+        r3 = ttk.Frame(frm)
+        r3.pack(fill="x", padx=6, pady=(2, 4))
+        self.btn_sweep = tk.Button(r3, text="Start Sweep", bg=C.go, fg="white", activebackground=C.go,
+                                   activeforeground="white", disabledforeground=C.faint, command=self.start_sweep)
+        self.btn_sweep.pack(side="left", padx=(0, 4))
+        self.btn_sweep_stop = tk.Button(r3, text="Stop", bg=C.stop, fg="white", activebackground=C.stop,
+                                        activeforeground="white", disabledforeground=C.faint,
                                         command=lambda: self.stop_sweep("stopped"))
         self.btn_sweep_stop.pack(side="left")
         ToolTip(r2, f"For each wavelength and power: set the SuperK filter, wait for its motors and the meter "
                     f"(at least {SETTLE_MIN_S:g} s, then the averages of two {SETTLE_WINDOW_S:g} s windows agree "
                     "within 'Settle within'), then read the photodiode and add the point. The SuperK's filter "
                     "settings are restored at the end. Emission is never touched.")
-        self.lbl_sweep = tk.Label(frm, text="", fg=C.muted, anchor="w", justify="left")
+        self.lbl_sweep = _Label(frm, text="", fg=C.muted, anchor="w", justify="left", wraplength=self.px(330))
         self.lbl_sweep.pack(fill="x", padx=6, pady=(0, 4))
 
     def _update_sweep_buttons(self, blocked=None):
@@ -928,11 +1012,23 @@ class CalibrateWindow:
             self.meter.close()
             self.meter = None
         self.panel.calibrate_window = None
+        if self.notebook is not None:
+            try:
+                self.notebook.unbind("<Button-2>", self._middle)
+            except tk.TclError:
+                pass
+            try:
+                self.notebook.forget(self.win)
+            except tk.TclError:
+                pass
         self.win.destroy()
 
     def lift(self):
-        self.win.deiconify()
-        self.win.lift()
+        if self.notebook is not None:
+            self.notebook.select(self.win)
+        else:
+            self.win.deiconify()
+            self.win.lift()
 
 
 def _fmt_mw(p):

@@ -528,10 +528,10 @@ class CalibratedPowerPanel:
         if self.calibrate_window is not None:
             self.calibrate_window.lift()
             return
-        from qt3utils.applications.qt3microscope.panels.power_calibrate import CalibrateWindow
+        from qt3utils.applications.qt3microscope.panels.power_calibrate import CalibrateTab
         if not self.running:
             self.start()
-        self.calibrate_window = CalibrateWindow(self)
+        self.calibrate_window = CalibrateTab(self)
 
     def _say(self, text, problem=False):
         self.msg.config(text=f"{time.strftime('%H:%M:%S')}  {text}" if text else "",

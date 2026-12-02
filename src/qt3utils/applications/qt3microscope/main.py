@@ -213,6 +213,9 @@ class MicroscopeWindow:
             self.tabs.add(page, text=f"  {name}  ")
             self.tab_pages[name] = page
         self.tabs.pack(side="top", fill="both", expand=True)
+        # Panels can open their own closable tabs (power calibration).
+        self.hub.notebook = self.tabs
+        self.hub.tab_pages = self.tab_pages
 
         self.drawer = self._build_drawer(self.hpane)
         self.hpane.add(self.drawer, weight=0)

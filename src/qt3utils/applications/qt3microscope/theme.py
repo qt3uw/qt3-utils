@@ -78,9 +78,19 @@ def apply(root, dark=False):
     widgets.GREEN, widgets.ORANGE, widgets.RED = C.green, C.orange, C.red
     widgets.GRAY, widgets.AMBER, widgets.HEADER_BG = C.faint, C.amber, C.header
     _apply_matplotlib()
-    if not dark:
-        return  # light: leave Tk's native look alone
-    _apply_tk_dark(root)
+    if dark:
+        _apply_tk_dark(root)
+    _scale_treeview(root)
+
+
+def _scale_treeview(root):
+    """Treeview rows are a fixed pixel height: fit them to the font (4K screens)."""
+    try:
+        from tkinter import font
+        line = font.nametofont("TkDefaultFont").metrics("linespace")
+        ttk.Style(root).configure("Treeview", rowheight=int(line * 1.35))
+    except tk.TclError:
+        pass
 
 
 def _apply_tk_dark(root):
@@ -128,6 +138,10 @@ def _apply_tk_dark(root):
     s.configure("TLabelframe", background=C.bg, bordercolor=C.border)
     s.configure("TLabelframe.Label", background=C.bg, foreground=C.text)
     s.configure("TSeparator", background=C.border)
+    s.configure("Treeview", background=C.field, fieldbackground=C.field, foreground=C.text, bordercolor=C.border)
+    s.map("Treeview", background=[("selected", C.select)], foreground=[("selected", C.text)])
+    s.configure("Treeview.Heading", background=C.header, foreground=C.text, bordercolor=C.border)
+    s.map("Treeview.Heading", background=[("active", C.header_active)])
     # clam draws check boxes, radio buttons and arrows at fixed pixel sizes:
     # scale them on high-resolution screens like the rest of the window.
     scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
