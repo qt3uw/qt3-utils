@@ -119,8 +119,13 @@ def load_flipper_config(path: Optional[str] = None) -> Qt3MirrorConfig:
     return load_flipper_config_dict(raw, source_label)
 
 
-def load_flipper_config_dict(raw: Any, source_label: str = "profile") -> Qt3MirrorConfig:
-    """Build the config from an already-loaded mapping (e.g. a QT3 Microscope profile section)."""
+def load_flipper_config_dict(raw: Any, source_label: str = "profile",
+                             n_flippers: Optional[int] = N_FLIPPERS) -> Qt3MirrorConfig:
+    """Build the config from an already-loaded mapping (e.g. a QT3 Microscope profile section).
+
+    n_flippers: the number of mirrors required (the standalone qt3mirror window
+    has room for exactly 4); None accepts 1 to 16 mirrors (QT3 Microscope).
+    """
     data = _require_mapping(raw, "root")
 
     device = data.get("device")
@@ -133,8 +138,11 @@ def load_flipper_config_dict(raw: Any, source_label: str = "profile") -> Qt3Mirr
         raise ValueError("sync pulse durations must be >= 0")
 
     flippers = data.get("flippers")
-    if not isinstance(flippers, list) or len(flippers) != N_FLIPPERS:
-        raise ValueError(f"config requires 'flippers' to be a list of exactly {N_FLIPPERS} entries")
+    if n_flippers is None:
+        if not isinstance(flippers, list) or not 1 <= len(flippers) <= 16:
+            raise ValueError("config requires 'flippers' to be a list of 1 to 16 entries")
+    elif not isinstance(flippers, list) or len(flippers) != n_flippers:
+        raise ValueError(f"config requires 'flippers' to be a list of exactly {n_flippers} entries")
 
     names: List[str] = []
     lines: List[str] = []

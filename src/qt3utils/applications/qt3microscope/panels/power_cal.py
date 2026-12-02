@@ -28,7 +28,10 @@ mirror (the VQLM's PDA100A2: 532 nm laser with M5 up, SuperK with M5 down)
 has a laser: entry naming an optics slot and the mirror. The slot then
 follows the mirror, so the newest calibration for that laser (and gain)
 loads by itself, and each laser keeps its own wavelength (fixed_wavelength_nm
-pins one, e.g. 532). uncalibrated_v_to_mw gives a laser a polynomial to use
+pins one, e.g. 532). A detector with white_light: true also sees the
+white light source the flip mirrors can put in (VQLM WL mirror): while it is
+in, the lasers are blocked and the reading shows "WL in" instead of mW
+(the volts still show). uncalibrated_v_to_mw gives a laser a polynomial to use
 until it has a calibration. Reads run on the hub's DAQ worker, so they never overlap other DAQ
 jobs, and pause while the standalone qt3santec has the DAQ for a sweep.
 """
@@ -696,11 +699,23 @@ class CalibratedPowerPanel:
         entry.configure(state="disabled" if fixed else "normal")
         r["wl_src"].config(text="fixed" if fixed else "")
 
+    def _wl_in(self, name):
+        """True while the white light mirror is in and this detector sees it."""
+        det = next((d for d in self.detectors if d["name"] == name), {})
+        flippers = getattr(self.hub, "flippers", None)
+        if not det.get("white_light") or flippers is None or not hasattr(flippers, "white_light_in"):
+            return False
+        return bool(flippers.white_light_in())
+
     def _laser_tick(self):
         """Follow the flip mirror that picks each detector's laser (VQLM: M5 up 532 nm, down SuperK)."""
         if self._closing:
             return
         flippers = getattr(self.hub, "flippers", None)
+        wl_now = tuple(self._wl_in(d["name"]) for d in self.detectors)
+        if wl_now != getattr(self, "_wl_shown", None):
+            self._wl_shown = wl_now
+            self._show()
         for lc in {lc["slot"]: lc for lc in self.laser_cfg.values()}.values():
             slot, mirror = lc["slot"], lc["mirror"]
             up = flippers.is_up(mirror) if flippers is not None else None
@@ -947,20 +962,35 @@ class CalibratedPowerPanel:
             if name not in self.last:
                 continue
             v, pk = self.last[name]
-            try:
-                p = self.to_mw(name, v)
-            except Exception as e:
-                logger.warning("power conversion failed for %s: %r", name, e)
-                p = float("nan")
-            powers.append(p)
-            for k in ("mw", "big_mw"):
-                r[k].configure(text=f"{p:.4f}")
+            wl_in = self._wl_in(name)
+            if r.get("laser_lbl") is not None:
+                r["laser_lbl"].config(text=f"{self.laser_of(name) or ''}{' blocked' if wl_in else ''}",
+                                      fg=C.faint if wl_in else C.accent)
+            if wl_in:
+                # The white light reaches the detector and the lasers are
+                # blocked: a laser calibration would give a made-up number.
+                powers.append(None)
+                for k in ("mw", "big_mw"):
+                    r[k].configure(text="WL in", fg=C.faint)
+            else:
+                try:
+                    p = self.to_mw(name, v)
+                except Exception as e:
+                    logger.warning("power conversion failed for %s: %r", name, e)
+                    p = float("nan")
+                powers.append(p)
+                for k in ("mw", "big_mw"):
+                    r[k].configure(text=f"{p:.4f}", fg=C.reading)
             gain = self.gains.get(name)
             r["volts"].configure(text=f"{v:.4f} V" + (f" · {gain} dB" if gain is not None else ""))
             r["big_v"].configure(text=f"{v:.4f} V")
             r["sat"].config(text="SATURATED" if pk >= SATURATION_FRACTION * DETECTOR_MAX_OUTPUT_V else "")
-        if powers:
-            summary = " · ".join(f"{p:.4f}" for p in powers) + " mW"
+        if powers and all(p is None for p in powers):
+            self.section.set_summary("WL in: lasers blocked")
+            self.set_status("WL in", GRAY)
+        elif powers:
+            summary = " · ".join("WL in" if p is None else f"{p:.4f}" for p in powers)
+            summary += " mW"
             self.section.set_summary(summary)
             saturated = any(r["sat"].cget("text") for r in self.rows)
             self.set_status(summary, ORANGE if saturated else GREEN)

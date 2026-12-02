@@ -569,6 +569,23 @@ class MicroscopeWindow:
             self.pop_in(key)
 
     # ----- saved window state (step 8) -------------------------------------
+    def _fresh_start(self):
+        """The window reopened after more than RESTORE_WITHIN_S (or for the
+        first time): open the profile's fresh_start tab and put the flip
+        mirrors in its preset (VQLM: Camera tab, "WL - Camera", 2026-12-02)."""
+        fresh = self.profile.get("fresh_start") or {}
+        tab = fresh.get("tab")
+        if tab in self.tab_pages:
+            try:
+                self.tabs.select(self.tab_pages[tab])
+            except tk.TclError:
+                pass
+        preset = fresh.get("preset")
+        fp = getattr(self, "flippers_panel", None)
+        if preset and fp is not None:
+            logger.info("fresh start: flip mirrors to %r", preset)
+            fp.apply_preset_on_connect(preset)
+
     def _load_state(self):
         """Returns (saved state, whether it is recent enough to restore the
         folded sections, popped-out windows and open tab)."""
@@ -590,6 +607,7 @@ class MicroscopeWindow:
     def _restore_late(self):
         """Things that need the panels built first: open tab, popped-out windows."""
         if not self.recent:
+            self._fresh_start()
             return
         tab = self.saved.get("tab")
         if tab in self.tab_pages:
@@ -752,6 +770,7 @@ class MicroscopeWindow:
         if fp is None or not fp.auto_targets:
             return
         fp.auto_enabled = lambda: bool(self.prefs.get("auto_mirrors", False))
+        fp._show_levels()  # the white light chip's color depends on it
         detector = (self.profile.get("hardware", {}).get("scope") or {}).get("detector") or "SPCM"
         fp.AUTO_LABELS = {"camera": "Auto: Camera", "counter": f"Auto: {detector}"}
         to_counter = lambda go: fp.auto_switch("counter", go)  # noqa: E731
@@ -905,6 +924,9 @@ class MicroscopeWindow:
             set_verbose_logging(prefs.get("verbose_log", False))
             if not prefs.get("verbose_log", False):
                 logger.info("Verbose logging is off.")
+        fp = getattr(self, "flippers_panel", None)
+        if fp is not None:
+            fp._show_levels()  # white light chip: amber only with automatic mirrors off
         if restart:
             self.restart()
         else:
