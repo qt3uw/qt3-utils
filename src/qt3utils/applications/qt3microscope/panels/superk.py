@@ -9,7 +9,8 @@ SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on bot
     CLOSED (yellow, emission on, shutter closed): opens the shutter -> ON.
   "Laser off" in the body turns emission off.
 - Body: center wavelength, linewidth (filter bandwidth), output power (mW, the
-  front panel's power, with the most it can give at this setting) and rep rate
+  front panel's power, as a box and a slider spanning 0 to the most it can
+  give at this λ/Δλ) and rep rate
   (seed rate / pulse picker ratio, with its period); each with Set and read
   back. A "check interlock" warning, and the watchdog time.
 - ⚙ (shown by itself while not connected): Connect / Disconnect, and Request
@@ -146,14 +147,32 @@ class SuperKPanel:
         ToolTip(self.p_btn, "Output power setpoint in mW (the front panel's power), read back. The laser "
                 "ignores a setpoint it can't reach: 'max' is what it can give at this wavelength and linewidth.")
 
+        # Row 2: power slider over the range the SuperK can give at this λ/Δλ (Kendall
+        # 2026-12-02). Dragging shows the value in the box; letting go sets it.
+        bar = ttk.Frame(grid)
+        bar.grid(row=2, column=1, columnspan=5, sticky="ew", padx=(4, 0), pady=(0, 2))
+        self.pmin_lbl = tk.Label(bar, text="0", fg=C.muted, font=("TkDefaultFont", 8))
+        self.pmin_lbl.pack(side="left")
+        self.p_var = tk.DoubleVar(value=0.0)
+        self.p_scale = ttk.Scale(bar, from_=0.0, to=1.0, orient="horizontal", variable=self.p_var,
+                                 command=self._slider_moved)
+        self.p_scale.pack(side="left", fill="x", expand=True, padx=4)
+        self.prange_lbl = tk.Label(bar, text="", fg=C.muted, font=("TkDefaultFont", 8))
+        self.prange_lbl.pack(side="left")
+        self.p_scale.bind("<ButtonRelease-1>", lambda e: self._slider_released())
+        ToolTip(self.p_scale, lambda: "Output power: drag, then let go to set it. The bar spans 0 to the most the "
+                f"SuperK can give at {self._range_text()}. Type an exact value in the box above.")
+        self._slider_dragging = False
+        self._p_range_max = None
+
         # Row 2: rep rate.
-        label("Rep", 2, 0)
+        label("Rep", 3, 0)
         self.rate_var = tk.StringVar()
         self.rate_box = ttk.Combobox(grid, textvariable=self.rate_var, width=22,
                                      values=[rate_text(r, self.seed) for r in RATIOS if r <= self.max_ratio])
-        self.rate_box.grid(row=2, column=1, columnspan=4, sticky="w", padx=(4, 0), pady=1)
+        self.rate_box.grid(row=3, column=1, columnspan=4, sticky="w", padx=(4, 0), pady=1)
         self.rate_btn = ttk.Button(grid, text="Set", width=4, command=self.set_rate)
-        self.rate_btn.grid(row=2, column=5, sticky="e", padx=(4, 0))
+        self.rate_btn.grid(row=3, column=5, sticky="e", padx=(4, 0))
         ToolTip(self.rate_btn, f"Repetition rate: the {self.seed:g} MHz seed divided by a whole number (the "
                 "pulse picker ratio). Pick one or type a rate in MHz; the nearest possible rate is set and "
                 "read back, with its period.")
@@ -335,6 +354,47 @@ class SuperKPanel:
         self.link.set_power(p, lambda s: self._done(f"Power set: {s.power_setpoint_mw:.4g} mW."),
                             self._fail("set the power"))
 
+    def _range_text(self):
+        st = self.link.state
+        if st is None:
+            return "this setting"
+        return f"{st.center_nm:g} nm, {st.bandwidth_nm:g} nm wide"
+
+    def _slider_moved(self, _value=None):
+        if self._p_range_max is None:
+            return
+        self._slider_dragging = True
+        v = self.p_var.get()
+        self.p_entry.delete(0, "end")
+        self.p_entry.insert(0, f"{v:.3g}")
+
+    def _slider_released(self):
+        if not self._slider_dragging:
+            return
+        self._slider_dragging = False
+        if self._p_range_max is None or not self._ready():
+            return
+        v = max(self.p_var.get(), self._p_range_max / 1000.0)  # the SuperK ignores 0
+        self.p_entry.delete(0, "end")
+        self.p_entry.insert(0, f"{v:.3g}")
+        self.set_power()
+
+    def _update_power_bar(self, st, ready):
+        """Range 0..est max at this λ/Δλ; the slider sits at the setpoint unless being dragged."""
+        mx = st.est_max_mw if st is not None else None
+        if mx is None or mx <= 0:
+            self._p_range_max = None
+            self.p_scale.state(["disabled"])
+            self.prange_lbl.config(text="")
+            return
+        if self._p_range_max is None or abs(mx - self._p_range_max) > 1e-9:
+            self._p_range_max = mx
+            self.p_scale.configure(to=mx)
+        self.prange_lbl.config(text=f"{mx:.3g} mW")
+        self.p_scale.state(["!disabled"] if ready else ["disabled"])
+        if not self._slider_dragging and st.power_setpoint_mw is not None:
+            self.p_var.set(min(st.power_setpoint_mw, mx))
+
     def parse_rate(self, text):
         """A pulse picker ratio from '39 MHz (25.64 ns)', '39', '500 kHz' or '÷2'."""
         t = text.strip().lower().replace(",", "")
@@ -432,6 +492,7 @@ class SuperKPanel:
             self.info_read.config(text=info)
             self.pmax_lbl.config(text=(f"set {st.power_setpoint_mw:.4g}" if st.power_setpoint_mw is not None else "")
                                  + (f" · max {st.est_max_mw:.3g}" if st.est_max_mw is not None else ""))
+            self._update_power_bar(st, ready and not link.paused)
             if not self._filled:  # the first reading fills the boxes
                 self._filled = True
                 for e, v in ((self.wl_entry, st.center_nm), (self.bw_entry, st.bandwidth_nm),
@@ -460,6 +521,7 @@ class SuperKPanel:
             self.wl_read.config(text="—")
             self.info_read.config(text="")
             self.pmax_lbl.config(text="")
+            self._update_power_bar(None, False)
             self.warn_lbl.config(text="")
             self.wd_lbl.config(text="")
             text = {"held": f"in use by {link.held_by}", "error": "not connected"}.get(status, "")
