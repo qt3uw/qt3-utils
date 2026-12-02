@@ -130,15 +130,17 @@ class ScopePanel:
         btns = ttk.Frame(ctrl)
         btns.grid(row=2, column=0, columnspan=3, sticky="w", pady=(3, 0))
         # One Start/Pause button; Reset and Save as icons with tooltips.
-        self.start_btn = tk.Button(btns, text="Start", width=7, bg=C.go, fg="white", activeforeground="white",
+        self.start_btn = tk.Button(btns, text="Start", width=7, pady=3, bg=C.go, fg="white", activeforeground="white",
                                    font=("TkDefaultFont", 9, "bold"), command=self._start_or_pause)
         self.pause_btn = self.start_btn
         self.reset_btn = tk.Button(btns, text="↺", width=3, command=self.reset)
         self.save_btn = tk.Button(btns, text="⤓", width=3, command=self.save)
         ToolTip(self.reset_btn, "Reset: clear the trace (sample time and raw counts can change after this)")
         ToolTip(self.save_btn, "Save the trace (scope_YYYYMMDD_HHMMSS)")
+        # sticky="ns": all three as tall as the tallest (the icon buttons'
+        # symbol font is taller than the bold Start text).
         for i, b in enumerate((self.start_btn, self.reset_btn, self.save_btn)):
-            b.grid(row=0, column=i, padx=1)
+            b.grid(row=0, column=i, padx=1, sticky="ns")
         self.msg_var = _ScopeMessages(self.hub, "Scope", self.section)
 
         self.plot_frame = ttk.Frame(body)

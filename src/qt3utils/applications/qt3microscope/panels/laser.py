@@ -65,9 +65,10 @@ class LaserPanel:
     def _build(self, body):
         """Simplified 2026-12-02: one colored ON/OFF toggle in the section
         header (green ON, gray OFF, orange unknown), usable while folded. The
-        connection line and Reconnect are behind the ⚙ and show by themselves
-        when the connection is lost. Messages go to the status bar and Log."""
-        conn = ttk.Frame(self.section.settings("Connection"))
+        body (folded by default) is just the connection line and Reconnect;
+        the section opens by itself when the connection is lost. Messages go
+        to the status bar and Log."""
+        conn = ttk.Frame(body)
         conn.pack(fill="x")
         self.conn_dot = tk.Canvas(conn, width=14, height=14, highlightthickness=0)
         self.conn_dot.pack(side="left")
@@ -76,7 +77,7 @@ class LaserPanel:
         ttk.Label(conn, textvariable=self.conn_var).pack(side="left", padx=(6, 10))
         self.reconnect_btn = ttk.Button(conn, text="Reconnect", command=self.reconnect)
         self.reconnect_btn.pack(side="right")
-        self._auto_shown = False  # settings opened by a lost connection
+        self._auto_shown = False  # section opened by a lost connection
 
         self.msg_var = StatusLine(self.hub, "Laser", self.section)
 
@@ -107,12 +108,12 @@ class LaserPanel:
     def _set_connection(self, ok, text):
         self.conn_dot.itemconfigure(self._dot, fill=GREEN if ok else RED)
         self.conn_var.set(text)
-        if not ok and not self.section._settings_shown:
+        if not ok and not self.section.is_open:
             self._auto_shown = True
-            self.section.show_settings(True)
+            self.section.set_open(True)
         elif ok and self._auto_shown:
             self._auto_shown = False
-            self.section.show_settings(False)
+            self.section.set_open(False)
             self.section.set_alert(None)
 
     def _show_state(self, state, note=""):
