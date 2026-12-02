@@ -22,8 +22,10 @@ reads these files too.
 """
 
 import copy
+import datetime
 import logging
 import time
+from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -43,6 +45,8 @@ SETTLE_ABS_TOL_MW = 0.0005  # or this much (for near-dark readings)
 SETTLE_TIMEOUT_S = 20.0
 METER_DARK_WARN_MW = 0.02
 METER_WL_TOLERANCE_NM = 0.6
+COMPARE_LOG_DIR = Path.home() / ".qt3utils" / "qt3power_compare"
+COMPARE_LOG_S = 1.0  # one log line per second
 
 
 class _Label(ttk.Label):
@@ -194,6 +198,23 @@ class CalibrateTab:
         self.lbl_meter_status.pack(side="left", padx=6)
         self.lbl_meter = _Label(mrow, text="--", font=("TkDefaultFont", 14, "bold"), fg=C.reading)
         self.lbl_meter.pack(side="right", padx=(12, 0))
+        crow = ttk.Frame(meter)
+        crow.pack(fill="x", padx=6, pady=(0, 4))
+        self.lbl_compare = _Label(crow, text="", fg=C.muted, justify="left", wraplength=self.px(330))
+        self.lbl_compare.pack(side="top", anchor="w")
+        lrow = ttk.Frame(meter)
+        lrow.pack(fill="x", padx=6, pady=(0, 4))
+        self.var_log = tk.BooleanVar(value=False)
+        ttk.Checkbutton(lrow, text="Log to file (1/s)", variable=self.var_log,
+                        command=self._toggle_compare_log).pack(side="left")
+        self.lbl_log = _Label(lrow, text="", fg=C.muted)
+        self.lbl_log.pack(side="left", padx=6)
+        ToolTip(crow, "The power panel's reading against the meter (minus the meter's dark, when measured), "
+                      "for the detector, laser, optics and gain set now. A drift here with nothing touched means "
+                      "the share of light reaching the photodiode changed (polarization, pointing), "
+                      "not the power at the objective.")
+        self._log_file = None
+        self._log_last = 0.0
 
         dark = ttk.LabelFrame(left, text="Dark (once per laser and gain)")
         dark.pack(fill="x", **pad)
@@ -310,6 +331,7 @@ class CalibrateTab:
             return
         if self.meter is not None:
             self._show_meter()
+        self._show_compare()
         self.refresh(light=True)
         self.win.after(METER_POLL_MS, self._tick)
 
@@ -449,6 +471,66 @@ class CalibrateTab:
         self.lbl_meter_status.config(text=text + (f"; {s.error}" if s.error else ""),
                                      fg=C.red if s.error else (C.green if wl_ok else C.orange))
         self.lbl_meter.config(text="--" if s.power_mw is None else _fmt_mw(s.power_mw))
+
+    def _compare_values(self):
+        """(panel mW, meter mW minus its dark, photodiode V, dark subtracted?) or None."""
+        s = self.meter.state if self.meter is not None else None
+        name = self.name()
+        if s is None or not s.connected or s.power_mw is None or name not in self.panel.last:
+            return None
+        v = self.panel.last[name][0]
+        try:
+            panel_mw = self.panel.to_mw(name, v)
+        except Exception:
+            return None
+        meter_dark = (self.dark.get(self.current_key()) or (None, None))[1]
+        meter = s.power_mw - (meter_dark or 0.0)
+        return panel_mw, meter, v, meter_dark is not None
+
+    def _show_compare(self):
+        vals = self._compare_values()
+        if vals is None:
+            self.lbl_compare.config(text="Panel vs meter: connect the meter" if self.meter is None else "")
+            return
+        panel_mw, meter, v, dark = vals
+        diff = (panel_mw / meter - 1) * 100 if abs(meter) > 1e-9 else float("nan")
+        big = abs(diff) >= 2
+        self.lbl_compare.config(
+            text=f"Panel {_fmt_mw(panel_mw)} vs meter {_fmt_mw(meter)}{' (dark subtracted)' if dark else ''}: "
+                 f"{diff:+.1f}%", fg=C.orange if big else C.muted)
+        now = time.time()
+        if self._log_file is not None and now - self._log_last >= COMPARE_LOG_S:
+            self._log_last = now
+            name = self.name()
+            try:
+                with open(self._log_file, "a", encoding="utf-8") as f:
+                    f.write(f"{datetime.datetime.now().isoformat(timespec='seconds')},{name},"
+                            f"\"{self.describe_key(self.current_key())}\",{self.wavelength():g},"
+                            f"{v:.6f},{panel_mw:.6g},{meter:.6g},{diff:.3f}\n")
+            except OSError as e:
+                self.lbl_log.config(text=f"log error: {e}", fg=C.red)
+                self._log_file = None
+                self.var_log.set(False)
+
+    def _toggle_compare_log(self):
+        if not self.var_log.get():
+            if self._log_file is not None:
+                self.lbl_log.config(text=f"saved {self._log_file.name}", fg=C.muted)
+            self._log_file = None
+            return
+        try:
+            COMPARE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+            path = COMPARE_LOG_DIR / f"qt3power_compare_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("time,detector,setup,wavelength_nm,photodiode_V,panel_mW,meter_mW,panel_vs_meter_pct\n")
+        except OSError as e:
+            self.lbl_log.config(text=f"log error: {e}", fg=C.red)
+            self.var_log.set(False)
+            return
+        self._log_file = path
+        self._log_last = 0.0
+        self.lbl_log.config(text=f"logging to {path.name}", fg=C.muted)
+        logger.info("panel vs meter log: %s", path)
 
     def _meter_ready(self):
         s = self.meter.state if self.meter is not None else None
