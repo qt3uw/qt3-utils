@@ -394,6 +394,18 @@ class ToolTip:
         text = self.text() if callable(self.text) else self.text  # text may be a function
         tk.Label(tw, text=text, justify="left", background=C.tooltip, relief="solid",
                  borderwidth=1, wraplength=self.wrap, padx=6, pady=4).pack()
+        # Keep it on screen: near the right (or bottom) edge it opens to the
+        # left of (or above) the widget instead of running off.
+        tw.update_idletasks()
+        w, h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+        top = self.widget.winfo_toplevel()
+        right = min(top.winfo_rootx() + top.winfo_width(), self.widget.winfo_screenwidth())
+        bottom = self.widget.winfo_screenheight()
+        if x + w > right - 4:
+            x = max(0, right - w - 4)
+        if y + h > bottom - 4:
+            y = max(0, self.widget.winfo_rooty() - h - 4)
+        tw.wm_geometry(f"+{x}+{y}")
 
     def _hide(self, _event=None):
         self._cancel()

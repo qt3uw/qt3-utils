@@ -94,7 +94,9 @@ class LaserPanel:
         self._show_state(None)
 
     def _paint_toggle(self, text, color):
-        self.q_toggle.configure(text=text, bg=color, activebackground=color)
+        # Dark text on the orange "unknown" color, white on green and gray.
+        fg = "#000000" if color == ORANGE else "white"
+        self.q_toggle.configure(text=text, bg=color, activebackground=color, fg=fg, activeforeground=fg)
 
     def _toggle(self):
         if self._state is True:
