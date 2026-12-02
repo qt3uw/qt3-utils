@@ -13,6 +13,10 @@ import threading
 import time
 
 logger = logging.getLogger(__name__)
+# Panel messages (Hub.post) go to the Log at INFO even when other modules
+# only log warnings.
+status_logger = logging.getLogger("qt3utils.applications.qt3microscope.status")
+status_logger.setLevel(logging.INFO)
 
 # With verbose logging on (File > Preferences), every job is logged at DEBUG
 # with how long it took, except these frequent ones, which are logged only
@@ -80,7 +84,23 @@ class Hub:
         self._workers = {}
         self._closers = []
         self._closed = False
+        self._listeners = []
         self._tk.after(self._poll_ms, self._poll)
+
+    # ----- status messages (the panels' old message lines) -------------------
+    def on_message(self, fn):
+        """fn(source, text, level) runs on every post() (the window's status bar)."""
+        self._listeners.append(fn)
+
+    def post(self, source, text, level="info"):
+        """A panel's message: to the Log, and to the status bar at the bottom."""
+        status_logger.log(logging.WARNING if level in ("warning", "error") else logging.INFO,
+                          "%s: %s", source, text)
+        for fn in self._listeners:
+            try:
+                fn(source, text, level)
+            except Exception:
+                logger.exception("status listener failed")
 
     def worker(self, name):
         if name not in self._workers:

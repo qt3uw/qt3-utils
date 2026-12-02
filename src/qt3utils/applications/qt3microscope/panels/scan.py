@@ -29,7 +29,7 @@ from tkinter import filedialog, ttk
 
 import numpy as np
 
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED
+from qt3utils.applications.qt3microscope.widgets import GRAY, RED, StatusLine
 from qt3utils.applications.qt3microscope import counters, savedir
 from qt3utils.applications.qt3microscope.theme import C, save_figure
 
@@ -83,6 +83,80 @@ def gaussian_peak(xs, ys, start, lo, hi):
         return start, False
 
 
+def _mmss(seconds):
+    seconds = max(0, int(round(seconds)))
+    h, rem = divmod(seconds, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+class ScanProgress(ttk.Frame):
+    """Progress bar and time left for a scan (replaced the scan status text,
+    2026-12-02). Other messages (done, canceled, errors) go to the status bar
+    at the bottom of the window and the Log through set()."""
+
+    def __init__(self, parent, hub, source, scale=1.0):
+        super().__init__(parent)
+        self.bar = ttk.Progressbar(self, orient="horizontal", mode="determinate", maximum=1000,
+                                   length=int(220 * scale))
+        self.bar.pack(fill="x")
+        self.text = ttk.Label(self, text="", foreground=C.muted)
+        self.text.pack(anchor="w")
+        self._line = StatusLine(hub, source)
+        self._timer = None
+        self._shown = True  # gridded by the tab, then hidden with finish()
+
+    def set(self, text):
+        self._line.set(text)
+
+    def get(self):
+        return self._line.get()
+
+    def _show(self, show):
+        if show and not self._shown:
+            self.grid()
+        elif not show and self._shown:
+            self.grid_remove()
+        self._shown = show
+
+    def rows(self, done, total, started, done_at_start=0, paused=False):
+        """Image scan: done of total rows, started = time.time() when this run began."""
+        self._stop_timer()
+        self._show(True)
+        self.bar.configure(value=1000 * done / max(1, total))
+        rows_run = done - done_at_start
+        if paused:
+            left = "paused"
+        elif rows_run > 0:
+            left = f"{_mmss((time.time() - started) / rows_run * (total - done))} left"
+        else:
+            left = "estimating time left"
+        self.text.configure(text=f"Row {done} of {total} · {left}")
+
+    def timed(self, label, seconds):
+        """One job of known length (an XYZ line scan): fill the bar over that time."""
+        self._stop_timer()
+        self._show(True)
+        t0 = time.time()
+
+        def tick():
+            elapsed = time.time() - t0
+            self.bar.configure(value=min(1000, 1000 * elapsed / max(seconds, 1e-3)))
+            left = seconds - elapsed
+            self.text.configure(text=f"{label} · {_mmss(left)} left" if left > 0 else f"{label} · finishing")
+            self._timer = self.after(200, tick)
+        tick()
+
+    def _stop_timer(self):
+        if self._timer is not None:
+            self.after_cancel(self._timer)
+            self._timer = None
+
+    def finish(self):
+        self._stop_timer()
+        self._show(False)
+
+
 class ScanEngine:
     """
     Shared by the scan tabs: owns the ScanController (built on first use, on the
@@ -91,6 +165,7 @@ class ScanEngine:
     """
 
     def __init__(self, hub, stage, scope, scan_cfg, counter_cfg):
+        self.hub = hub
         self.worker = hub.worker("daq")
         self.stage = stage
         self.scope = scope
@@ -442,9 +517,9 @@ class ImageScanTab(_PlotTab):
         self.optimize_btn = ttk.Button(self.left, text="Optimize Position",
                                        command=lambda: self.on_optimize and self.on_optimize())
         self.optimize_btn.grid(row=r + 10, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.status = tk.StringVar(value="")
-        ttk.Label(self.left, textvariable=self.status, foreground=GRAY, justify="left",
-                  wraplength=int(230 * scale)).grid(row=r + 11, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.status = ScanProgress(self.left, engine.hub, "Image scan", scale)
+        self.status.grid(row=r + 11, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.status.finish()
         self._lock_left_width()
         self._show_position()
         self.range_e.bind("<KeyRelease>", lambda e: self.redraw() if self.shown is None else None)
@@ -732,6 +807,8 @@ class ImageScanTab(_PlotTab):
         self._pause = False
         self._cancel = False
         self.status.set(text)
+        self._run_started = (time.time(), scan["index"])
+        self.status.rows(scan["index"], scan["n_pixels"], *self._run_started)
         self._buttons()
         self.engine.submit("scan start", lambda: self.engine.ctrl().counter_controller.start(), self._row_or_fail)
 
@@ -790,7 +867,8 @@ class ImageScanTab(_PlotTab):
             if self.shown is scan or self.pinned is scan:
                 self.redraw()
             self._gallery_update(scan)
-            self.status.set(f"Image {scan['id']}: row {i + 1} of {scan['n_pixels']}")
+            self.status.rows(i + 1, scan["n_pixels"], *getattr(self, "_run_started", (time.time(), i + 1)),
+                             paused=self._pause)
         self._row_or_fail(ok, result)
 
     def _finish(self, scan, text, home, paused=False, canceled=False):
@@ -814,6 +892,10 @@ class ImageScanTab(_PlotTab):
                 self._pin_list()
             self.engine.release()
             self.status.set(text if ok else f"{text} Stopping failed: {result}")
+            if paused:
+                self.status.rows(scan["index"], scan["n_pixels"], time.time(), scan["index"], paused=True)
+            else:
+                self.status.finish()
             self._buttons()
             self.redraw()
             if self._restart:
@@ -1063,9 +1145,9 @@ class LineScanTab(_PlotTab):
         self.drift_var = tk.StringVar(value="")
         ttk.Label(self.left, textvariable=self.drift_var, justify="left",
                   wraplength=int(230 * scale)).grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.status = tk.StringVar(value="Scans around the current position, then moves to the fitted peak.")
-        ttk.Label(self.left, textvariable=self.status, foreground=GRAY, justify="left",
-                  wraplength=int(230 * scale)).grid(row=10, column=0, columnspan=2, sticky="w", pady=(10, 0))
+        self.status = ScanProgress(self.left, engine.hub, "XYZ Optimization", scale)
+        self.status.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.status.finish()
         # Where the confocal image goes: "below" the X | Y | Z plots, or "left"
         # in this settings column (profile scan: line: image_place).
         self.image_place = str(self.cfg.get("image_place", "below")).lower()
@@ -1149,7 +1231,9 @@ class LineScanTab(_PlotTab):
                 "title": f"Line {sid}  {ts.strftime('%H:%M:%S')}  {axis.upper()} {rng:g} µm, {n} px, {t:g} s"}
         self._add_scan(scan)
         self._set_running(True)
-        self.status.set(f"Scanning {axis.upper()}{note}...")
+        if note:
+            self.status.set(f"Scanning {axis.upper()}{note}")
+        self.status.timed(f"Scanning {axis.upper()}", t)
 
         def job():
             c = self.engine.ctrl()
@@ -1181,6 +1265,7 @@ class LineScanTab(_PlotTab):
 
     def _end(self, text):
         self.engine.release()
+        self.status.finish()
         self.status.set(text)
         self._set_running(False)
         self.redraw()

@@ -38,7 +38,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED, ToolTip
+from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED, StatusLine, ToolTip
 from qt3utils.applications.qt3microscope.theme import C
 from qt3utils.applications.qt3microscope.panels.power import _big, _load_large, _save_large
 
@@ -354,8 +354,34 @@ class CalibratedPowerPanel:
                 text = f"Not calibrated for {what} yet: using the old polynomial"
             if r.get("laser_lbl") is not None:
                 r["laser_lbl"].config(text=self.laser_of(name) or "")
-            r["status"].config(text=text, fg=getattr(C, STATUS_COLOR_KEYS.get(status, "muted")))
+            color = getattr(C, STATUS_COLOR_KEYS.get(status, "muted"))
+            if self._fallback(name) is not None:
+                status, short, color = "fallback", "Old polynomial: not calibrated yet", C.orange
+            else:
+                short = self._short_status(status, self.cal_paths[name], library)
+            r["status_full"] = text
+            r["status"].config(text=short)
+            d = r["dot"]
+            d.delete("all")
+            size = int(d.cget("width"))
+            d.create_oval(1, 1, size - 1, size - 1, fill=color, outline="")
         self._show()
+
+    @staticmethod
+    def _short_status(status, path, library):
+        """'Calibrated 2 Dec' and the like; the full text is in the tooltip."""
+        when = None
+        if path is not None:
+            from pathlib import Path
+            when = next((i.saved for i in library if i.path.resolve() == Path(path).resolve()), None)
+        day = f"{when.day} {when.strftime('%b')}" if when is not None else ""
+        if status == "current":
+            return f"Calibrated {day}".strip()
+        if status == "older":
+            return f"Older calibration {day}, newer exists".strip()
+        if status == "wrong_optics":
+            return "Calibration doesn't match optics or gain"
+        return "Thorlabs default curve"
 
     def conversion_text(self, name):
         det = self.cals[name]
@@ -396,8 +422,16 @@ class CalibratedPowerPanel:
 
     # -- GUI ---------------------------------------------------------------
     def _build(self, body):
+        """Simplified 2026-12-02. Each detector: name, the laser it sees
+        (read-only, follows the flip mirror), the mW reading with the volts and
+        gain as small gray text, then a colored dot with a short calibration
+        status and the wavelength. Gain, Δλ, the optics (Dichroic, and Laser
+        when the mirror is unknown), the SuperK link and Calibrate... are behind
+        the ⚙. Reading starts by itself; ⏸ in the header pauses it."""
         scale = max(1.0, body.winfo_fpixels("1i") / 96.0)
         wrap = int(330 * scale)
+        self.scale = scale
+        gear = self.section.settings()
         self.rows = []
         for det in self.detectors:
             name = det["name"]
@@ -414,7 +448,7 @@ class CalibratedPowerPanel:
                 laser_lbl.pack(side="left", padx=(6, 0))
             mw = tk.Label(row, text="--", font=MW_FONT, fg=C.reading)
             mw_unit = ttk.Label(row, text="mW")
-            volts = tk.Label(row, text="", font=V_FONT, fg=C.muted)
+            volts = tk.Label(row, text="", font=("TkDefaultFont", 8), fg=C.faint)
             sat = tk.Label(row, text="", fg=C.red, font=("TkDefaultFont", 9, "bold"))
             sat.pack(side="right")
             big_mw_line = ttk.Frame(box)
@@ -425,19 +459,45 @@ class CalibratedPowerPanel:
             big_v = tk.Label(big_v_line, text="", font=_big(V_FONT), fg=C.text, padx=12)
             big_v.pack(side="left")
 
-            opts = ttk.Frame(box)
-            opts.pack(fill="x")
-            ttk.Label(opts, text="λ (nm)").pack(side="left")
-            wl_entry = ttk.Entry(opts, width=9)
-            wl_entry.pack(side="left", padx=(4, 2))
+            line2 = ttk.Frame(box)
+            line2.pack(fill="x")
+            dot = tk.Canvas(line2, width=int(10 * scale), height=int(10 * scale), highlightthickness=0, bd=0,
+                            bg=C.bg)
+            dot.pack(side="left", padx=(0, 4))
+            status = tk.Label(line2, text="", anchor="w")
+            status.pack(side="left")
+            # Where the wavelength comes from (fixed, from SuperK, from Santec):
+            # kept as text for the Calibrate tab, shown as the box's tooltip.
+            wl_src = tk.Label(line2, text="", fg=C.muted)
+            ttk.Label(line2, text="nm").pack(side="right")
+            wl_entry = ttk.Entry(line2, width=8)
+            wl_entry.pack(side="right", padx=(4, 2))
             wl_entry.insert(0, f"{self.wavelengths[name]:g}")
-            wl_src = tk.Label(opts, text="", fg=C.muted)
-            wl_src.pack(side="left", padx=(2, 8))
+            ToolTip(wl_entry, lambda w=wl_src: "Wavelength" + (f": {w.cget('text')}" if w.cget("text") else
+                                                               ", typed here"))
+            ttk.Label(line2, text="λ").pack(side="right")
+            # One short line, only while this detector should follow the SuperK
+            # but the SuperK is not being read (details in its tooltip).
+            sk_warn = tk.Label(box, text="", anchor="w", justify="left", wraplength=wrap, fg=C.orange,
+                               font=("TkDefaultFont", 9, "bold"))
+            self._sk_warn_tip = ""
+            ToolTip(sk_warn, lambda: self._sk_warn_tip)
+
+            # Behind the ⚙: gain and (for SuperK detectors) linewidth.
+            opts = ttk.Frame(gear)
+            opts.pack(fill="x", pady=(0, 4))
+            ttk.Label(opts, text=name, width=10).pack(side="left")
+            ttk.Label(opts, text="Gain").pack(side="left")
+            gain_var = tk.StringVar(value="" if self.gains.get(name) is None else f"{self.gains[name]} dB")
+            gain = ttk.Combobox(opts, textvariable=gain_var, state="readonly", width=6,
+                                values=[f"{g} dB" for g in self.cal.GAIN_OPTIONS_DB.get(name, ())])
+            gain.pack(side="left", padx=(4, 8))
+            ToolTip(gain, f"Position of the {name} gain switch. Calibrations are matched to it.")
             lw_entry = lw_box = None
             if name in self.superk_dets:
                 # Linewidth, for when the SuperK is not read (NKT CONTROL holds it).
                 lw_box = ttk.Frame(opts)
-                ttk.Label(lw_box, text="Δλ").pack(side="left")
+                ttk.Label(lw_box, text="Δλ (nm)").pack(side="left")
                 lw_entry = ttk.Entry(lw_box, width=5)
                 lw_entry.pack(side="left", padx=(2, 0))
                 lw_entry.insert(0, f"{self.linewidths.get(name, 0.0):g}")
@@ -445,22 +505,12 @@ class CalibratedPowerPanel:
                     lw_entry.bind(ev, lambda _e, n=name: self._typed_linewidth(n))
                 ToolTip(lw_entry, "Linewidth (nm): the SuperK filter bandwidth. Filled in from the SuperK while "
                                   "it is read; type it while NKT CONTROL holds the SuperK.")
-            gain_var = tk.StringVar(value="" if self.gains.get(name) is None else f"{self.gains[name]} dB")
-            gain = ttk.Combobox(opts, textvariable=gain_var, state="readonly", width=6,
-                                values=[f"{g} dB" for g in self.cal.GAIN_OPTIONS_DB.get(name, ())])
-            gain.pack(side="right")
-            ttk.Label(opts, text="Gain").pack(side="right", padx=(0, 4))
-            ToolTip(gain, f"Position of the {name} gain switch. Calibrations are matched to it.")
-            status = tk.Label(box, text="", anchor="w", justify="left", wraplength=wrap)
-            status.pack(fill="x")
-            # Shown while this detector should follow the SuperK but the SuperK is not being read.
-            sk_warn = tk.Label(box, text="", anchor="w", justify="left", wraplength=wrap, fg=C.orange,
-                               font=("TkDefaultFont", 9, "bold"))
 
             r = {"key": name, "det": det, "row": row, "mw": mw, "mw_unit": mw_unit, "volts": volts, "sat": sat,
                  "big_mw_line": big_mw_line, "big_mw": big_mw, "big_v_line": big_v_line, "big_v": big_v,
                  "wl_entry": wl_entry, "wl_src": wl_src, "gain_var": gain_var, "status": status, "opts": opts,
-                 "laser_lbl": laser_lbl, "lw_entry": lw_entry, "lw_box": lw_box, "sk_warn": sk_warn}
+                 "laser_lbl": laser_lbl, "lw_entry": lw_entry, "lw_box": lw_box, "sk_warn": sk_warn,
+                 "dot": dot, "line2": line2, "status_full": ""}
             for w in (mw, big_mw, *big_mw_line.winfo_children()):
                 w.bind("<Double-Button-1>", lambda _e, r=r: self.toggle_size(r, "mw"))
             for w in (volts, big_v):
@@ -470,25 +520,29 @@ class CalibratedPowerPanel:
                 w.bind("<KP_Enter>", lambda _e, r=r: self._typed_wavelength(r))
                 w.bind("<FocusOut>", lambda _e, r=r: self._typed_wavelength(r))
             gain.bind("<<ComboboxSelected>>", lambda _e, r=r: self._gain_changed(r))
-            for w in (mw, volts, status):
-                ToolTip(w, lambda n=name: self.conversion_text(n))
+            for w in (mw, volts):
+                ToolTip(w, lambda n=name: self.conversion_text(n) + "\n\nDouble-click to enlarge.")
+            for w in (status, dot):
+                ToolTip(w, lambda r=r: f"{r['status_full']}\n\n{self.conversion_text(r['key'])}")
             self.rows.append(r)
             self._show_size(r)
 
-        optics = ttk.Frame(body)
+        optics = ttk.Frame(gear)
         optics.pack(fill="x", pady=(2, 0))
         self.path_vars, self.path_boxes, self.path_src = {}, {}, {}
         mirror_of = {lc["slot"]: lc["mirror"] for lc in self.laser_cfg.values()}
         for slot, spec in self.path_model.slots.items():
-            ttk.Label(optics, text=slot).pack(side="left")
+            line = ttk.Frame(optics)
+            line.pack(fill="x", pady=1)
+            ttk.Label(line, text=slot, width=10).pack(side="left")
             var = tk.StringVar(value=self.path_model.installed.get(slot))
-            box = ttk.Combobox(optics, textvariable=var, state="readonly", width=10, values=list(spec["options"]))
+            box = ttk.Combobox(line, textvariable=var, state="readonly", width=14, values=list(spec["options"]))
             box.pack(side="left", padx=(4, 4))
             box.bind("<<ComboboxSelected>>", lambda _e, s=slot: self._optic_changed(s))
             if slot in mirror_of:
                 ToolTip(box, f"The laser the detector sees. It follows flip mirror {mirror_of[slot]} while the "
                              "flip mirrors are connected; otherwise pick it here. Calibrations are matched to it.")
-                src = tk.Label(optics, text="", fg=C.muted)
+                src = tk.Label(line, text="", fg=C.muted)
                 src.pack(side="left", padx=(0, 8))
                 self.path_src[slot] = src
             else:
@@ -497,41 +551,46 @@ class CalibratedPowerPanel:
             self.path_boxes[slot] = box
 
         if self.superk is not None:
-            sk = ttk.Frame(body)
+            sk = ttk.Frame(gear)
             sk.pack(fill="x", pady=(4, 0))
-            ttk.Label(sk, text="SuperK").pack(side="left")
+            ttk.Label(sk, text="SuperK", width=10).pack(side="left")
             self.superk_btn = ttk.Button(sk, text="Connect", width=10, command=self._toggle_superk)
             self.superk_btn.pack(side="left", padx=4)
             self.superk_lbl = tk.Label(sk, text="not connected", fg=C.muted, anchor="w", justify="left",
-                                       wraplength=int(250 * max(1.0, body.winfo_fpixels("1i") / 96.0)))
+                                       wraplength=int(220 * scale))
             self.superk_lbl.pack(side="left", fill="x")
             ToolTip(self.superk_btn, "Read the SuperK CHROMATUNE over Ethernet (read only, every 2 s): its "
                                      "filter wavelength and bandwidth become the detector's wavelength and "
                                      "linewidth. The SuperK takes one client: close NKT CONTROL's Ethernet "
                                      "link first. Reconnects at launch if it was connected.")
 
-        ctrl = ttk.Frame(body)
+        ctrl = ttk.Frame(gear)
         ctrl.pack(fill="x", pady=(6, 0))
-        self.start_btn = tk.Button(ctrl, text="Start", bg=C.go, fg="white", width=8, command=self.start)
-        self.start_btn.pack(side="left")
-        self.stop_btn = tk.Button(ctrl, text="Stop", bg=C.stop, fg="white", width=8, command=self.stop)
-        self.stop_btn.pack(side="left", padx=6)
-        self.state_var = tk.StringVar(value="Stopped")
-        ttk.Label(ctrl, textvariable=self.state_var).pack(side="left", padx=6)
         self.calibrate_window = None
         cal_btn = ttk.Button(ctrl, text="Calibrate...", command=self.open_calibrate)
-        cal_btn.pack(side="right")
+        cal_btn.pack(side="left")
         ToolTip(cal_btn, "Calibrate a detector against the PM100D power meter at the objective. "
                          "Saved calibrations load here by themselves.")
-        chans = ", ".join(f"{d['name']} {self.device}/{d['channel']}" for d in self.detectors)
-        hint = ttk.Label(body, foreground=C.muted, wraplength=wrap, justify="left",
-                         text=f"{chans}. Hover a reading for its conversion; double-click to enlarge.")
-        hint.pack(anchor="w", pady=(4, 0))
-        self.msg = tk.Label(body, text="", fg=C.muted, wraplength=wrap, justify="left", anchor="w")
-        self.msg.pack(fill="x")
+        chans = ", ".join(f"{d['name']} on {self.device}/{d['channel']}" for d in self.detectors)
+        ttk.Label(ctrl, text=chans, foreground=C.muted).pack(side="left", padx=8)
+
+        # Pause/resume in the header: reading starts by itself.
+        self.pause_btn = tk.Button(self.section.quick, text="⏸", width=2, padx=0, pady=0, bd=1, relief="flat",
+                                   bg=C.header, activebackground=C.header_active, cursor="hand2",
+                                   command=self._toggle_running)
+        self.pause_btn.pack(side="left", padx=(0, 2))
+        self._pause_tip = ToolTip(self.pause_btn, lambda: "Pause the power readings" if self.running
+                                  else "Resume the power readings")
+        self.msg = StatusLine(self.hub, "Power", self.section)
         if self.path_error is not None:
             self._say(f"Could not read the qt3power optics file ({self.path_error}); using the built-in path.",
                       problem=True)
+
+    def _toggle_running(self):
+        if self.running:
+            self.stop()
+        else:
+            self.start()
 
     def open_calibrate(self):
         if self.calibrate_window is not None:
@@ -543,9 +602,7 @@ class CalibratedPowerPanel:
         self.calibrate_window = CalibrateTab(self)
 
     def _say(self, text, problem=False):
-        self.msg.config(text=f"{time.strftime('%H:%M:%S')}  {text}" if text else "",
-                        fg=C.red if problem else C.muted,
-                        font=("TkDefaultFont", 9, "bold") if problem else ("TkDefaultFont", 9))
+        self.msg.set(text, "warning" if problem else "info")
 
     def _is_large(self, r, kind):
         return bool(self.large.get(f"{r['key']}_{kind}", False))
@@ -561,7 +618,7 @@ class CalibratedPowerPanel:
         if self._is_large(r, "v"):
             r["big_v_line"].pack(fill="x", after=r["big_mw_line"] if self._is_large(r, "mw") else r["row"])
         else:
-            r["volts"].pack(side="right", padx=(0, 6))
+            r["volts"].pack(side="left", padx=(6, 0), after=r["mw_unit"] if not self._is_large(r, "mw") else None)
 
     def toggle_size(self, r, kind):
         key = f"{r['key']}_{kind}"
@@ -770,7 +827,7 @@ class CalibratedPowerPanel:
         if box is not None:
             if follows:
                 if box.winfo_manager() == "":
-                    box.pack(side="left", padx=(0, 4), after=r["wl_src"])
+                    box.pack(side="left", padx=(0, 4))
             else:
                 box.pack_forget()
         if not follows or sk.connected:
@@ -785,16 +842,19 @@ class CalibratedPowerPanel:
         if lw is not None:
             lw.configure(state="normal")
         if sk.status == "connecting":
-            text = "Connecting to the SuperK..."
+            text, tip = "Connecting to the SuperK...", ""
         elif sk.status == "error":
-            text = ("Can't read the SuperK (is NKT CONTROL connected to it?). Type the SuperK wavelength and "
-                    "linewidth here by hand whenever you change them.")
+            text = "SuperK not read: type λ here, Δλ under ⚙"
+            tip = ("Can't read the SuperK (is NKT CONTROL connected to it?). Type the SuperK wavelength here and "
+                   f"its linewidth under ⚙ whenever you change them. Error: {sk.error}")
         else:
-            text = ("The SuperK is not being read. Type its wavelength and linewidth here by hand whenever you "
-                    "change them, or press SuperK Connect (close NKT CONTROL's Ethernet link first).")
+            text = "SuperK not read: type λ here, Δλ under ⚙"
+            tip = ("The SuperK is not being read. Type its wavelength here and its linewidth under ⚙ whenever "
+                   "you change them, or press SuperK Connect under ⚙ (close NKT CONTROL's Ethernet link first).")
+        self._sk_warn_tip = tip
         r["sk_warn"].config(text=text)
         if r["sk_warn"].winfo_manager() == "":
-            r["sk_warn"].pack(fill="x", after=r["status"])
+            r["sk_warn"].pack(fill="x", after=r["line2"])
 
     def _save_linewidths(self):
         try:
@@ -835,20 +895,17 @@ class CalibratedPowerPanel:
     # -- reading -----------------------------------------------------------
     def start(self):
         if not self.detectors:
-            self.state_var.set("No detectors in the profile")
+            self._say("No detectors in the profile", problem=True)
             return
         self.running = True
-        self.state_var.set("Running")
-        self._say("")
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
+        self.pause_btn.configure(text="⏸")
+        self.section.set_alert(None)
         self._tick()
 
     def stop(self):
         self.running = False
-        self.state_var.set("Stopped")
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
+        self.pause_btn.configure(text="▶")
+        self.section.set_summary("paused")
 
     def _tick(self):
         if not self.running or self._closing:
@@ -859,9 +916,8 @@ class CalibratedPowerPanel:
         except Exception:
             busy = False
         if busy:
-            self.state_var.set("Paused: qt3santec sweep has the DAQ")
+            self.section.set_summary("paused: qt3santec sweep has the DAQ")
         elif not self._waiting:  # skip a tick rather than queue up reads
-            self.state_var.set("Running")
             self._waiting = True
             channels = [d["channel"] for d in self.detectors]
             self.worker.submit("power read",
@@ -875,8 +931,7 @@ class CalibratedPowerPanel:
             return
         if not ok:
             self.stop()
-            self.state_var.set("DAQ error")
-            self._say(f"{result}. Press Start to try again.", problem=True)
+            self._say(f"DAQ error: {result}. Press ▶ in the header to try again.", problem=True)
             self.section.set_summary("DAQ error")
             self.set_status("error", RED)
             return
@@ -900,8 +955,9 @@ class CalibratedPowerPanel:
             powers.append(p)
             for k in ("mw", "big_mw"):
                 r[k].configure(text=f"{p:.4f}")
-            for k in ("volts", "big_v"):
-                r[k].configure(text=f"{v:.4f} V")
+            gain = self.gains.get(name)
+            r["volts"].configure(text=f"{v:.4f} V" + (f" · {gain} dB" if gain is not None else ""))
+            r["big_v"].configure(text=f"{v:.4f} V")
             r["sat"].config(text="SATURATED" if pk >= SATURATION_FRACTION * DETECTOR_MAX_OUTPUT_V else "")
         if powers:
             summary = " · ".join(f"{p:.4f}" for p in powers) + " mW"

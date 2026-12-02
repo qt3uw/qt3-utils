@@ -31,7 +31,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED, ToolTip
+from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, StatusLine, ToolTip
 from qt3utils.applications.qt3microscope.theme import C
 
 logger = logging.getLogger(__name__)
@@ -130,7 +130,12 @@ class SantecPanel:
         scale = max(1.0, body.winfo_fpixels("1i") / 96.0)
         wrap = int(330 * scale)
 
-        conn = ttk.Frame(body)
+        # Simplified 2026-12-02: connection and the laser list are behind the ⚙
+        # (shown by themselves while not connected); the body is the routed
+        # laser, wavelength and power on one line, then the Set boxes on one
+        # line. The one ON/OFF is the colored toggle in the header.
+        gear = self.section.settings()
+        conn = ttk.Frame(gear)
         conn.pack(fill="x")
         self.conn_dot = tk.Canvas(conn, width=14, height=14, highlightthickness=0)
         self.conn_dot.pack(side="left")
@@ -147,7 +152,7 @@ class SantecPanel:
         ToolTip(self.disconnect_btn, "Turns the laser output off and lets go of the lasers, so the "
                 "qt3santec app can connect. Closing the window does the same.")
 
-        lst = ttk.Frame(body)
+        lst = ttk.Frame(gear)
         lst.pack(fill="x", pady=(6, 0))
         self.laser_labels = {}
         self.range_labels = {}
@@ -166,30 +171,28 @@ class SantecPanel:
 
         # Readback of the routed laser.
         rb = ttk.Frame(body)
-        rb.pack(fill="x", pady=(6, 2))
+        rb.pack(fill="x", pady=(0, 2))
+        self.laser_read = tk.Label(rb, text="", font=("TkDefaultFont", 10, "bold"), fg=C.accent)
+        self.laser_read.pack(side="left", anchor="s", pady=(0, 2))
         self.wl_read = tk.Label(rb, text="—", font=("TkDefaultFont", 16, "bold"), fg=C.reading)
-        self.wl_read.pack(side="left")
+        self.wl_read.pack(side="left", padx=(8, 0))
         self.pw_read = tk.Label(rb, text="", font=("TkDefaultFont", 11), fg=C.muted)
         self.pw_read.pack(side="left", padx=(10, 0), anchor="s", pady=(0, 2))
-        self.out_btn = tk.Button(rb, text="Laser OFF", width=10, bg=GRAY, fg="white",
-                                 activebackground=GRAY, font=("TkDefaultFont", 9, "bold"),
-                                 command=self.toggle_output)
-        self.out_btn.pack(side="right")
-        ToolTip(self.out_btn, "Turns the routed laser's output on or off (:POW:STAT). "
-                "Setting a wavelength or a power turns it on, as in qt3santec.")
 
         grid = ttk.Frame(body)
-        grid.pack(fill="x", pady=(4, 0))
-        ttk.Label(grid, text="Wavelength (nm)").grid(row=0, column=0, sticky="w")
-        self.wl_entry = ttk.Entry(grid, width=12)
-        self.wl_entry.grid(row=0, column=1, padx=6, pady=2)
-        self.wl_btn = ttk.Button(grid, text="Set", width=6, command=self.set_wavelength)
-        self.wl_btn.grid(row=0, column=2)
-        ttk.Label(grid, text="Power (dBm)").grid(row=1, column=0, sticky="w")
-        self.pw_entry = ttk.Entry(grid, width=12)
-        self.pw_entry.grid(row=1, column=1, padx=6, pady=2)
-        self.pw_btn = ttk.Button(grid, text="Set", width=6, command=self.set_power)
-        self.pw_btn.grid(row=1, column=2)
+        grid.pack(fill="x", pady=(2, 0))
+        ttk.Label(grid, text="λ").pack(side="left")
+        self.wl_entry = ttk.Entry(grid, width=10)
+        self.wl_entry.pack(side="left", padx=(4, 2))
+        ttk.Label(grid, text="nm").pack(side="left")
+        self.wl_btn = ttk.Button(grid, text="Set", width=4, command=self.set_wavelength)
+        self.wl_btn.pack(side="left", padx=(4, 12))
+        ttk.Label(grid, text="P").pack(side="left")
+        self.pw_entry = ttk.Entry(grid, width=6)
+        self.pw_entry.pack(side="left", padx=(4, 2))
+        ttk.Label(grid, text="dBm").pack(side="left")
+        self.pw_btn = ttk.Button(grid, text="Set", width=4, command=self.set_power)
+        self.pw_btn.pack(side="left", padx=(4, 0))
         ToolTip(self.wl_btn, "Picks the laser whose range covers this wavelength best, routes the "
                 "switch to it and turns its output on (the previous laser's output goes off).")
         ToolTip(self.pw_btn, f"Power for every connected laser, {POWER_MIN_DBM:g} to +{POWER_MAX_DBM:g} dBm, "
@@ -202,22 +205,22 @@ class SantecPanel:
             entry.bind("<Return>", lambda e, b=btn: b.invoke())
             entry.bind("<KP_Enter>", lambda e, b=btn: b.invoke())
 
-        self.msg = tk.Label(body, text="", fg=C.muted, wraplength=wrap, justify="left", anchor="w")
-        self.msg.pack(fill="x", pady=(6, 0))
+        self.msg = StatusLine(self.hub, "Santec", self.section)
 
-        # Header buttons: usable while the section is folded.
-        self.q_on = tk.Button(self.section.quick, text="ON", padx=6, pady=0, command=lambda: self.set_output(True))
-        self.q_off = tk.Button(self.section.quick, text="OFF", padx=6, pady=0, command=lambda: self.set_output(False))
-        self.q_on.pack(side="left", padx=1)
-        self.q_off.pack(side="left", padx=(1, 4))
+        # The one output toggle, in the header so it works while folded:
+        # green ON, gray OFF (same look as the VQLM laser).
+        self.out_btn = tk.Button(self.section.quick, text="OFF", width=6, padx=4, pady=0, bd=1,
+                                 bg=GRAY, fg="white", activebackground=GRAY, activeforeground="white", disabledforeground="#d0d0d0",
+                                 font=("TkDefaultFont", 9, "bold"), command=self.toggle_output)
+        self.out_btn.pack(side="left", padx=(1, 4))
+        ToolTip(self.out_btn, "Turns the routed laser's output on or off (:POW:STAT). "
+                "Setting a wavelength or a power turns it on, as in qt3santec.")
+        self._auto_gear = False
         self._update_controls()
         self._refresh_list()
 
     def _say(self, text, problem=False):
-        stamp = time.strftime("%H:%M:%S")
-        self.msg.config(text=f"{stamp}  {text}" if text else "",
-                        fg=C.red if problem else C.muted,
-                        font=("TkDefaultFont", 9, "bold") if problem else ("TkDefaultFont", 9))
+        self.msg.set(text, "warning" if problem else "info")
 
     def connected(self):
         return bool(self.ctrl is not None and self.ctrl.is_connected and self.ctrl.lasers)
@@ -227,8 +230,14 @@ class SantecPanel:
         ready = on and not self._busy
         for w in (self.wl_btn, self.pw_btn):
             w.configure(state="normal" if ready else "disabled")
-        for w in (self.out_btn, self.q_on, self.q_off):
-            w.configure(state="normal" if ready else "disabled")
+        self.out_btn.configure(state="normal" if ready else "disabled")
+        # Connection controls show by themselves while not connected.
+        if not on and not self._busy and not self.section._settings_shown:
+            self._auto_gear = True
+            self.section.show_settings(True)
+        elif on and self._auto_gear:
+            self._auto_gear = False
+            self.section.show_settings(False)
         self.connect_btn.configure(state="disabled" if (on or self._busy) else "normal")
         self.disconnect_btn.configure(state="normal" if (on and not self._busy) else "disabled")
         self.conn_dot.itemconfigure(self._dot, fill=GREEN if on else GRAY)
@@ -264,9 +273,9 @@ class SantecPanel:
 
     def _show_output(self, on):
         if on:
-            self.out_btn.config(text="Laser ON", bg=C.orange, activebackground=C.orange)
+            self.out_btn.config(text="ON", bg=GREEN, activebackground=GREEN)
         else:
-            self.out_btn.config(text="Laser OFF", bg=GRAY, activebackground=GRAY)
+            self.out_btn.config(text="OFF", bg=GRAY, activebackground=GRAY)
 
     def _wl_decimals(self):
         """Decimals in the last wavelength set (e.g. 1550.25 -> 2), else 0."""
@@ -282,6 +291,7 @@ class SantecPanel:
             self.set_status("—", GRAY)
             self.wl_read.config(text="—")
             self.pw_read.config(text="")
+            self.laser_read.config(text="")
             self._show_output(False)
             return
         if r is None or r.get("laser") is None:
@@ -289,6 +299,7 @@ class SantecPanel:
             self.set_status("no laser routed", ORANGE)
             self.wl_read.config(text="—")
             self.pw_read.config(text="")
+            self.laser_read.config(text="no laser routed")
             self._show_output(False)
             return
         wl = r.get("wavelength_nm")
@@ -299,9 +310,10 @@ class SantecPanel:
         pw_text = f"{pw:+.2f} {r.get('power_unit', 'dBm')}" if pw is not None else ""
         state = "ON" if r.get("on") else "OFF"
         self.wl_read.config(text=wl_text)
-        self.pw_read.config(text=f"{r['laser']}   {pw_text}")
+        self.laser_read.config(text=r["laser"])
+        self.pw_read.config(text=pw_text)
         self._show_output(bool(r.get("on")))
-        self.section.set_summary(f"{r['laser']} {short} {state}")
+        self.section.set_summary(f"{r['laser']} {short}")
         self.set_status(f"{short} {state}", GREEN if r.get("on") else C.amber)
 
     # -- jobs --------------------------------------------------------------

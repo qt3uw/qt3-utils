@@ -20,7 +20,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from qt3utils.applications.qt3microscope import counters
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, RED
+from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, RED, StatusLine, ToolTip
 from qt3utils.applications.qt3microscope import savedir
 from qt3utils.applications.qt3microscope.theme import C, save_figure
 
@@ -67,9 +67,21 @@ def _qt3utils_version():
         return "unknown"
 
 
+class _ScopeMessages(StatusLine):
+    """Scope messages to the status bar, minus the routine ones (the button shows those)."""
+    ROUTINE = ("Running", "Paused", "Starting...")
+
+    def set(self, text, level=None):
+        if str(text).strip() in self.ROUTINE:
+            self._text = str(text)
+            return
+        super().set(text, level)
+
+
 class ScopePanel:
     def __init__(self, section, hub, cfg, set_status=None, scale=1.0):
         self.section = section
+        self.hub = hub
         # A DAQ counter shares the DAQ worker with the power panel and stage; the
         # SNSPD is its own device, so its slow reads get their own worker.
         self.worker = hub.worker("daq" if counters.is_daq_counter(cfg) else "counter")
@@ -110,30 +122,29 @@ class ScopePanel:
         self.sample_time_entry = ttk.Entry(ctrl, width=6)
         self.sample_time_entry.insert(0, f"{self.sample_time:g}")
         self.sample_time_entry.grid(row=1, column=1, sticky="w", padx=(4, 0))
+        # Raw counts is behind the ⚙ (simplified 2026-12-02).
         self.raw_var = tk.IntVar(value=0)
-        self.raw_check = ttk.Checkbutton(ctrl, text="Raw counts", variable=self.raw_var)
-        self.raw_check.grid(row=1, column=2, sticky="w", padx=(8, 0))
+        self.raw_check = ttk.Checkbutton(self.section.settings(), text="Raw counts (not counts per second)",
+                                         variable=self.raw_var)
+        self.raw_check.pack(anchor="w")
         btns = ttk.Frame(ctrl)
         btns.grid(row=2, column=0, columnspan=3, sticky="w", pady=(3, 0))
-        self.start_btn = tk.Button(btns, text="Start", width=6, bg=C.go, fg="white", command=self.start)
-        self.pause_btn = tk.Button(btns, text="Pause", width=6, command=self.pause)
-        self.reset_btn = tk.Button(btns, text="Reset", width=6, command=self.reset)
-        self.save_btn = tk.Button(btns, text="Save", width=6, command=self.save)
-        for i, b in enumerate((self.start_btn, self.pause_btn, self.reset_btn, self.save_btn)):
+        # One Start/Pause button; Reset and Save as icons with tooltips.
+        self.start_btn = tk.Button(btns, text="Start", width=7, bg=C.go, fg="white", activeforeground="white",
+                                   font=("TkDefaultFont", 9, "bold"), command=self._start_or_pause)
+        self.pause_btn = self.start_btn
+        self.reset_btn = tk.Button(btns, text="↺", width=3, command=self.reset)
+        self.save_btn = tk.Button(btns, text="⤓", width=3, command=self.save)
+        ToolTip(self.reset_btn, "Reset: clear the trace (sample time and raw counts can change after this)")
+        ToolTip(self.save_btn, "Save the trace (scope_YYYYMMDD_HHMMSS)")
+        for i, b in enumerate((self.start_btn, self.reset_btn, self.save_btn)):
             b.grid(row=0, column=i, padx=1)
-        self.msg_var = tk.StringVar(value=f"{counters.detector_name(self.cfg)} on {self._source_text()}")
-        ttk.Label(ctrl, textvariable=self.msg_var, foreground=GRAY, wraplength=int(280 * self.scale),
-                  justify="left").grid(row=3, column=0, columnspan=3, sticky="w", pady=(3, 0))
+        self.msg_var = _ScopeMessages(self.hub, "Scope", self.section)
 
         self.plot_frame = ttk.Frame(body)
         self.plot_frame.pack(side="left", fill="both", expand=True)
         self._build_plot()
 
-        # Header buttons: usable while the strip is folded.
-        self.q_start = tk.Button(self.section.quick, text="Start", padx=6, pady=0, command=self.start)
-        self.q_pause = tk.Button(self.section.quick, text="Pause", padx=6, pady=0, command=self.pause)
-        self.q_start.pack(side="left", padx=1)
-        self.q_pause.pack(side="left", padx=(1, 4))
 
     def _source_text(self):
         return counters.source_text(self.cfg)
@@ -215,7 +226,13 @@ class ScopePanel:
         self.ax.set_ylabel(self._ylabel(), fontsize=LABEL_PT)
         self.ax.tick_params(labelsize=TICK_PT)
         self.ax.grid(alpha=0.3)
+        self._plot_title()
         self.canvas.draw_idle()
+
+    def _plot_title(self):
+        """Detector and channel, in the plot's top left corner (was a line under the buttons)."""
+        self.ax.text(0.005, 0.97, f"{counters.detector_name(self.cfg)} on {self._source_text()}",
+                     transform=self.ax.transAxes, ha="left", va="top", fontsize=TICK_PT, color=C.faint)
 
     def _update_plot(self, force=False):
         if self.fig is None:
@@ -234,11 +251,24 @@ class ScopePanel:
         self.ax.set_ylabel(self._ylabel(), fontsize=LABEL_PT)
         self.ax.tick_params(labelsize=TICK_PT)
         self.ax.grid(alpha=0.3)
+        self._plot_title()
         self.canvas.draw_idle()
 
+    def _start_or_pause(self):
+        if self.running:
+            self.pause()
+        else:
+            self.start()
+
     def _set_buttons(self, start, pause, reset, save, settings):
-        for b, on in ((self.start_btn, start), (self.q_start, start), (self.pause_btn, pause),
-                      (self.q_pause, pause), (self.reset_btn, reset), (self.save_btn, save)):
+        b = self.start_btn
+        if pause:
+            b.configure(text="Pause", bg=C.amber, activebackground=C.amber, fg="#000000",
+                        activeforeground="#000000", state="normal")
+        else:
+            b.configure(text="Start", bg=C.go, activebackground=C.go, fg="white", activeforeground="white",
+                        state="normal" if start else "disabled")
+        for b, on in ((self.reset_btn, reset), (self.save_btn, save)):
             b.configure(state="normal" if on else "disabled")
         state = "normal" if settings else "disabled"
         self.sample_time_entry.configure(state=state)
@@ -304,7 +334,6 @@ class ScopePanel:
         self.section.set_summary("—")
         self._init_axes()
         self._enable_buttons()
-        self.msg_var.set(f"{counters.detector_name(self.cfg)} on {self._source_text()}")
 
     # -- DAQ jobs (run on the DAQ worker thread) -----------------------------
     def _daq_start(self):
@@ -401,10 +430,10 @@ class ScopePanel:
         self._set_buttons(start=True, pause=False, reset=True, save=bool(self.data_x), settings=False)
         self.set_status("paused", GRAY)
         if not ok:
-            self.msg_var.set(f"{time.strftime('%H:%M:%S')}  Stopping the counter failed: {result}")
+            self.msg_var.set(f"Stopping the counter failed: {result}")
 
     def _failed(self, err):
-        self.msg_var.set(f"{time.strftime('%H:%M:%S')}  DAQ error: {err}")
+        self.msg_var.set(f"DAQ error: {err}")
         self.section.set_summary("DAQ error")
         self.set_status("error", RED)
         has_data = bool(self.data_x)

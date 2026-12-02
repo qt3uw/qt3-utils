@@ -22,7 +22,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED
+from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, RED, StatusLine, ToolTip
 from qt3utils.applications.qt3microscope.theme import C
 
 logger = logging.getLogger(__name__)
@@ -70,6 +70,7 @@ class FlippersPanel:
     def __init__(self, section, hub, cfg, set_status=None):
         from qt3utils.applications.qt3mirror.config import load_flipper_config_dict
         self.section = section
+        self.hub = hub
         self.worker = hub.worker("daq")
         self.cfg = load_flipper_config_dict(cfg)
         self.set_status = set_status or (lambda value, color: None)
@@ -97,7 +98,13 @@ class FlippersPanel:
 
     # -- GUI ---------------------------------------------------------------
     def _build(self, body):
-        top = ttk.Frame(body)
+        """Simplified 2026-12-02: the mirrors are one row of toggle chips (the
+        DAQ line is in each chip's tooltip), then the preset buttons.
+        Connect/Disconnect/Initialize and All up/down are behind the ⚙; a
+        Reconnect button shows by itself after a failure. Messages go to the
+        status bar and Log."""
+        gear = self.section.settings()
+        top = ttk.Frame(gear)
         top.pack(fill="x")
         self.connect_btn = ttk.Button(top, text="Connect", command=self.connect)
         self.connect_btn.pack(side="left")
@@ -105,28 +112,33 @@ class FlippersPanel:
         self.disconnect_btn.pack(side="left", padx=4)
         self.sync_btn = ttk.Button(top, text="Initialize (sync UP)", command=self.sync_all_up)
         self.sync_btn.pack(side="left")
+        allrow = ttk.Frame(gear)
+        allrow.pack(fill="x", pady=(4, 0))
+        self.all_up_btn = ttk.Button(allrow, text="All up", command=lambda: self._do("All up", "all_up"))
+        self.all_up_btn.pack(side="left")
+        self.all_down_btn = ttk.Button(allrow, text="All down", command=lambda: self._do("All down", "all_down"))
+        self.all_down_btn.pack(side="left", padx=4)
 
-        grid = ttk.Frame(body)
-        grid.pack(fill="x", pady=(6, 0))
-        self.all_up_btn = ttk.Button(grid, text="All up", command=lambda: self._do("All up", "all_up"))
-        self.all_up_btn.grid(row=0, column=0, sticky="w", pady=(0, 4))
-        self.all_down_btn = ttk.Button(grid, text="All down", command=lambda: self._do("All down", "all_down"))
-        self.all_down_btn.grid(row=0, column=1, columnspan=2, sticky="w", pady=(0, 4))
+        # Shown only after a failure (connect or a mirror command).
+        self.retry_row = ttk.Frame(body)
+        ttk.Label(self.retry_row, text="Mirrors not responding", foreground=C.red).pack(side="left")
+        ttk.Button(self.retry_row, text="Reconnect", command=self.reconnect).pack(side="right")
+
+        row = ttk.Frame(body)
+        row.pack(fill="x")
         self.state_lbls, self.toggle_btns = [], []
         for i, name in enumerate(self.cfg.flipper_names):
-            ttk.Label(grid, text=name, font=("TkDefaultFont", 10, "bold")).grid(row=i + 1, column=0, sticky="w")
-            ttk.Label(grid, text=daq_label(self.cfg.flipper_lines[i]), foreground=GRAY).grid(
-                row=i + 1, column=3, sticky="w", padx=(6, 0))
-            lbl = tk.Label(grid, text="—", width=6)
-            lbl.grid(row=i + 1, column=1, padx=6, pady=1)
-            btn = ttk.Button(grid, text="Toggle", width=7, command=lambda i=i, n=name: self._do(f"Toggle {n}", "toggle", i))
-            btn.grid(row=i + 1, column=2, pady=1)
-            self.state_lbls.append(lbl)
-            self.toggle_btns.append(btn)
+            # A tk.Button so it can be colored: green UP, gray DOWN.
+            b = tk.Button(row, text=f"{name} —", padx=4, pady=1, bd=1, font=("TkDefaultFont", 9, "bold"),
+                          command=lambda i=i, n=name: self._do(f"Toggle {n}", "toggle", i))
+            b.pack(side="left", expand=True, fill="x", padx=1)
+            b.mirror_name = name
+            ToolTip(b, f"{name} on {daq_label(self.cfg.flipper_lines[i])}. Click to flip it.")
+            self.state_lbls.append(b)
+            self.toggle_btns.append(b)
 
-        ttk.Label(body, text="Presets", foreground=GRAY).pack(anchor="w", pady=(6, 0))
         pf = ttk.Frame(body)
-        pf.pack(fill="x")
+        pf.pack(fill="x", pady=(6, 0))
         self.preset_btns = []
         for j, pr in enumerate(self.cfg.presets):
             # tk buttons, so the preset the mirrors are in now can be colored.
@@ -140,11 +152,22 @@ class FlippersPanel:
         pf.columnconfigure(0, weight=1)
         pf.columnconfigure(1, weight=1)
 
-        wrap = int(330 * max(1.0, body.winfo_fpixels("1i") / 96.0))
-        self.msg_var = tk.StringVar(value="Not connected.")
-        ttk.Label(body, textvariable=self.msg_var, foreground=GRAY, wraplength=wrap,
-                  justify="left").pack(anchor="w", pady=(6, 0))
+        self.msg_var = StatusLine(self.hub, "Mirrors", self.section)
         self._idle_bg = self.state_lbls[0].cget("bg") if self.state_lbls else None
+        self._idle_fg = self.state_lbls[0].cget("fg") if self.state_lbls else None
+
+    def _show_retry(self, show):
+        if show and not self.retry_row.winfo_ismapped():
+            kids = self.section.body.pack_slaves()
+            after_gear = [w for w in kids if w is not self.section._settings]
+            self.retry_row.pack(fill="x", pady=(0, 4), before=after_gear[0] if after_gear else None)
+        elif not show:
+            self.retry_row.pack_forget()
+
+    def reconnect(self):
+        self._show_retry(False)
+        self.disconnect()
+        self.connect()
 
     def _connected(self):
         return self.controller is not None and self.controller.connected
@@ -170,10 +193,14 @@ class FlippersPanel:
     def _show_levels(self):
         levels = self.controller.levels if self._connected() else [None] * len(self.state_lbls)
         for lbl, lv in zip(self.state_lbls, levels):
+            n = lbl.mirror_name
             if lv is None:
-                lbl.configure(text="—", bg=self._idle_bg, fg=C.text)
+                lbl.configure(text=f"{n} —", bg=self._idle_bg, fg=self._idle_fg,
+                              activebackground=self._idle_bg)
             else:
-                lbl.configure(text="UP" if lv else "DOWN", bg=GREEN if lv else GRAY, fg="white")
+                color = GREEN if lv else GRAY
+                lbl.configure(text=f"{n} {'↑' if lv else '↓'}", bg=color, fg="white",
+                              activebackground=color, activeforeground="white")
         active = self._show_active_preset(levels)
         if self._connected():
             # The chip and the section header name the preset the mirrors are
@@ -268,7 +295,6 @@ class FlippersPanel:
     def _run(self, label, fn, on_ok=None, after=None):
         self._busy = True
         self._update_states()
-        self.msg_var.set(f"{label}...")
         started = time.time()
 
         def done(ok, result):
@@ -293,11 +319,13 @@ class FlippersPanel:
     def _finish_show(self, label, ok, result):
         self._busy = False
         if ok:
-            self.msg_var.set(f"{time.strftime('%H:%M:%S')}  {label}")
+            self.msg_var.set(label)
+            self._show_retry(False)
             save_state(self.controller.levels, self._last_action)
         else:
             self._last_action = ""
-            self.msg_var.set(f"{time.strftime('%H:%M:%S')}  {label} failed: {result}")
+            self.msg_var.set(f"{label} failed: {result}")
+            self._show_retry(True)
             self.set_status("error", RED)
         self._show_levels()
         if not ok:

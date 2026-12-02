@@ -2,8 +2,8 @@
 Laser panel: turns the VQLM laser on and off through the QICK-DAWG board.
 
 Same behavior as the standalone qt3laser app, placed in a drawer section.
-The section header keeps the laser state and ON/OFF buttons visible even
-when the section is folded.
+The section header has the one ON/OFF toggle (green ON, gray OFF, orange
+unknown), so it works while the section is folded.
 """
 
 import json
@@ -11,10 +11,9 @@ import logging
 import os
 import time
 import tkinter as tk
-import tkinter.font
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED
+from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED, StatusLine
 
 logger = logging.getLogger(__name__)
 
@@ -45,43 +44,6 @@ def save_last_state(state):
         logger.warning("could not save laser state: %r", e)
 
 
-class StripedBanner(tk.Canvas):
-    """A colored banner with bold text. With two colors it is drawn in
-    diagonal stripes (unknown state: yellow plus the last known color)."""
-
-    def __init__(self, parent, font=("TkDefaultFont", 14, "bold")):
-        self.font = font
-        scale = max(1.0, parent.winfo_fpixels("1i") / 96.0)
-        self.stripe = int(round(12 * scale))
-        height = tk.font.Font(root=parent, font=font).metrics("linespace") + int(round(10 * scale))
-        super().__init__(parent, height=height, highlightthickness=0, bd=0)
-        self._spec = ("", ORANGE, None)
-        self.bind("<Configure>", lambda e: self._redraw())
-
-    def show(self, text, color, color2=None):
-        self._spec = (text, color, color2)
-        self._redraw()
-
-    def _redraw(self):
-        text, c1, c2 = self._spec
-        w, h = max(1, self.winfo_width()), max(1, self.winfo_height())
-        self.delete("all")
-        self.configure(bg=c1)
-        if c2 is not None:
-            s = self.stripe
-            x = -h
-            k = 0
-            while x < w + h:
-                if k % 2:
-                    self.create_polygon(x, h, x + s, h, x + s + h, 0, x + h, 0, fill=c2, outline="")
-                x += s
-                k += 1
-            # A dark edge around the white letters keeps them readable on the stripes.
-            for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (2, 0), (-2, 0), (0, -2)):
-                self.create_text(w / 2 + dx, h / 2 + dy, text=text, font=self.font, fill="#333333")
-        self.create_text(w / 2, h / 2, text=text, font=self.font, fill="white")
-
-
 class LaserPanel:
     def __init__(self, section, hub, client, health_check_s=30, set_status=None):
         self.section = section
@@ -89,6 +51,7 @@ class LaserPanel:
         self.worker = hub.worker("qickdawg")
         self.health_check_ms = int(health_check_s * 1000)
         self.set_status = set_status or (lambda value, color, color2=None: None)
+        self.hub = hub
         self._busy = False
         self._closing = False
         self._after_switch = None  # callback(ok, error) for switch() (power Calibrate's dark)
@@ -100,7 +63,11 @@ class LaserPanel:
 
     # -- GUI ---------------------------------------------------------------
     def _build(self, body):
-        conn = ttk.Frame(body)
+        """Simplified 2026-12-02: one colored ON/OFF toggle in the section
+        header (green ON, gray OFF, orange unknown), usable while folded. The
+        connection line and Reconnect are behind the ⚙ and show by themselves
+        when the connection is lost. Messages go to the status bar and Log."""
+        conn = ttk.Frame(self.section.settings("Connection"))
         conn.pack(fill="x")
         self.conn_dot = tk.Canvas(conn, width=14, height=14, highlightthickness=0)
         self.conn_dot.pack(side="left")
@@ -109,52 +76,66 @@ class LaserPanel:
         ttk.Label(conn, textvariable=self.conn_var).pack(side="left", padx=(6, 10))
         self.reconnect_btn = ttk.Button(conn, text="Reconnect", command=self.reconnect)
         self.reconnect_btn.pack(side="right")
+        self._auto_shown = False  # settings opened by a lost connection
 
-        self.state_label = StripedBanner(body)
-        self.state_label.pack(fill="x", pady=6)
+        self.msg_var = StatusLine(self.hub, "Laser", self.section)
 
-        btns = ttk.Frame(body)
-        btns.pack(fill="x")
-        self.on_btn = tk.Button(btns, text="Laser ON", height=1, command=self.laser_on)
-        self.on_btn.pack(side="left", expand=True, fill="x", padx=(0, 3))
-        self.off_btn = tk.Button(btns, text="Laser OFF", height=1, command=self.laser_off)
-        self.off_btn.pack(side="left", expand=True, fill="x", padx=(3, 0))
-
-        self.msg_var = tk.StringVar(value="")
-        ttk.Label(body, textvariable=self.msg_var, foreground=GRAY,
-                  wraplength=int(330 * max(1.0, body.winfo_fpixels("1i") / 96.0)), justify="left").pack(anchor="w", pady=(6, 0))
-
-        # Header buttons: usable while the section is folded.
-        self.q_on = tk.Button(self.section.quick, text="ON", padx=6, pady=0, command=self.laser_on)
-        self.q_off = tk.Button(self.section.quick, text="OFF", padx=6, pady=0, command=self.laser_off)
-        self.q_on.pack(side="left", padx=1)
-        self.q_off.pack(side="left", padx=(1, 4))
+        # The one ON/OFF control, in the header so it works while folded.
+        self.q_toggle = tk.Button(self.section.quick, text="…", width=9, padx=4, pady=0, bd=1,
+                                  relief="raised", font=("TkDefaultFont", 9, "bold"),
+                                  fg="white", activeforeground="white", disabledforeground="#d0d0d0",
+                                  command=self._toggle)
+        self.q_toggle.pack(side="left", padx=(1, 4))
+        self._unknown_menu = tk.Menu(self.q_toggle, tearoff=0)
+        self._unknown_menu.add_command(label="Turn laser ON", command=self.laser_on)
+        self._unknown_menu.add_command(label="Turn laser OFF", command=self.laser_off)
+        self._state = None
         self._show_state(None)
+
+    def _paint_toggle(self, text, color):
+        self.q_toggle.configure(text=text, bg=color, activebackground=color)
+
+    def _toggle(self):
+        if self._state is True:
+            self.laser_off()
+        elif self._state is False:
+            self.laser_on()
+        else:  # unknown: ask which, rather than guess
+            x, y = self.q_toggle.winfo_rootx(), self.q_toggle.winfo_rooty() + self.q_toggle.winfo_height()
+            self._unknown_menu.tk_popup(x, y)
 
     def _set_connection(self, ok, text):
         self.conn_dot.itemconfigure(self._dot, fill=GREEN if ok else RED)
         self.conn_var.set(text)
+        if not ok and not self.section._settings_shown:
+            self._auto_shown = True
+            self.section.show_settings(True)
+        elif ok and self._auto_shown:
+            self._auto_shown = False
+            self.section.show_settings(False)
+            self.section.set_alert(None)
 
     def _show_state(self, state, note=""):
+        self._state = state
         if state is True:
-            self.state_label.show("Laser: ON", GREEN)
-            self.section.set_summary("ON")
+            self._paint_toggle("ON", GREEN)
+            self.section.set_summary("")
             self.set_status("ON", GREEN)
         elif state is False:
-            self.state_label.show("Laser: OFF", GRAY)
-            self.section.set_summary("OFF")
+            self._paint_toggle("OFF", GRAY)
+            self.section.set_summary("")
             self.set_status("OFF", GRAY)
         else:
             last, when = load_last_state()
-            if last is None:  # never set from here: plain yellow
-                self.state_label.show("Laser: unknown", ORANGE)
+            if last is None:  # never set from here: plain orange
+                self._paint_toggle("?", ORANGE)
                 self.section.set_summary("unknown")
                 self.set_status("?", ORANGE)
             else:
                 word = "ON" if last else "OFF"
                 color = GREEN if last else GRAY
-                self.state_label.show(f"Laser: unknown, {word} last", ORANGE, color)
-                self.section.set_summary(f"unknown, {word} last")
+                self._paint_toggle(f"? {word} last", ORANGE)
+                self.section.set_summary("")
                 self.set_status(f"? {word} last", ORANGE, color)
                 if when:
                     last_note = f"Last set {word} at {when}."
@@ -165,8 +146,7 @@ class LaserPanel:
     def _set_busy(self, busy):
         self._busy = busy
         state = "disabled" if busy else "normal"
-        for b in (self.on_btn, self.off_btn, self.q_on, self.q_off):
-            b.configure(state=state)
+        self.q_toggle.configure(state=state)
         self.reconnect_btn.configure(state=state)
 
     # -- actions -----------------------------------------------------------
@@ -222,9 +202,8 @@ class LaserPanel:
             self.section.after(1, lambda: then(ok, None if ok else str(result)))
         if not quiet:
             self._set_busy(False)
-        stamp = time.strftime("%H:%M:%S")
-        restart_note = (f"{stamp}  The board server restarted, so the laser pin may "
-                        "have reset. Press ON or OFF to set it.")
+        restart_note = ("The board server restarted, so the laser pin may "
+                        "have reset. Click the orange ? in the header to set it.")
         if name == "ping":
             if ok and result:
                 self._set_connection(True, f"Connected to {self.client.host}")
@@ -234,7 +213,7 @@ class LaserPanel:
                 self._show_state(None, restart_note)
             else:
                 self._set_connection(False, "Lost connection, retrying")
-                self.msg_var.set(f"{stamp}  Board stopped answering. Retrying every "
+                self.msg_var.set("Board stopped answering. Retrying every "
                                  f"{self.health_check_ms // 1000} s.")
             return
         if not ok:
@@ -242,7 +221,7 @@ class LaserPanel:
                                  f"Connected to {self.client.host}" if self.client.connected
                                  else "Not connected, retrying")
             if not quiet:
-                self.msg_var.set(f"{stamp}  {result}")
+                self.msg_var.set(f"{name.replace('_', ' ')} failed: {result}", "warning")
             return
         self._set_connection(True, f"Connected to {self.client.host}")
         if name == "connect":
@@ -250,18 +229,18 @@ class LaserPanel:
                 self.client.server_restarted = False
                 self._show_state(None, restart_note)
             elif self.client.laser_state is None:
-                self._show_state(None, f"{stamp}  Connected. Press ON or OFF to set the laser.")
+                self._show_state(None, "Connected. Click the orange ? in the header to set the laser.")
             else:
                 save_last_state(self.client.laser_state)
-                self._show_state(self.client.laser_state, f"{stamp}  Reconnected")
+                self._show_state(self.client.laser_state, "Reconnected")
         elif name == "laser_on":
             self.client.server_restarted = False
             save_last_state(True)
-            self._show_state(True, f"{stamp}  Laser on")
+            self._show_state(True, "Laser on")
         elif name == "laser_off":
             self.client.server_restarted = False
             save_last_state(False)
-            self._show_state(False, f"{stamp}  Laser off")
+            self._show_state(False, "Laser off")
 
     def close(self):
         self._closing = True

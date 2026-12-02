@@ -42,7 +42,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.widgets import AMBER, GRAY, GREEN, ORANGE, RED
+from qt3utils.applications.qt3microscope.widgets import AMBER, GRAY, GREEN, ORANGE, RED, ToolTip
 from qt3utils.applications.qt3microscope.theme import C
 
 logger = logging.getLogger(__name__)
@@ -93,35 +93,66 @@ class MicrostagePanel(ttk.Frame):
 
     # -- layout --------------------------------------------------------------
     def _build(self):
+        """Simplified 2026-12-02: on screen are the title, the joystick chip,
+        Lock and the X/Y position. Set, steps, Home/Center, arrow keys and
+        cryostat mode are behind the ⚙. Connect shows only after a failed
+        connection; the note under the position shows only for a warning or
+        an unhomed stage (the rest is the position's tooltip)."""
         scale = self.scale
         top = ttk.Frame(self)
         top.pack(fill="x")
         ttk.Label(top, text="XY micrometers", font=("TkDefaultFont", 10, "bold")).pack(side="left")
+        self.gear_btn = tk.Button(top, text="⚙", width=2, padx=0, pady=0, bd=1, relief="flat",
+                                  cursor="hand2", command=self.toggle_settings)
+        self.gear_btn.pack(side="left", padx=(6, 0))
+        ToolTip(self.gear_btn, "Show or hide Set, steps, Home, arrow keys and cryostat mode")
         self.lock_btn = tk.Button(top, width=10, command=self.toggle_lock, font=("TkDefaultFont", 9, "bold"))
         self.lock_btn.pack(side="right")
         # Shown only when the stage could not be connected.
         self.connect_btn = ttk.Button(top, text="Connect", width=8, command=self._connect)
         self.state_lbl = tk.Label(top, text="Connecting...", fg=GRAY)
         self.state_lbl.pack(side="right", padx=8)
+        self.js_cfg = dict(self.cfg.get("joystick") or {})  # micrometer step sizes
+        self.js_chip = None
+        if self.jc is not None:
+            # One chip for the joystick: click to give it to the micrometers,
+            # then the piezos, then nobody.
+            self.js_chip = tk.Button(top, text="Joystick: off", padx=6, pady=0, bd=1, relief="groove",
+                                     cursor="hand2", font=("TkDefaultFont", 8), command=self._js_cycle)
+            self.js_chip.pack(side="right", padx=(6, 0))
+            ToolTip(self.js_chip, "Who the USB joystick moves. Click: micrometers, then piezos (twist = Z), "
+                                  "then off.")
 
-        grid = ttk.Frame(self)
-        grid.pack(fill="x", pady=(4, 0))
-        self.move_widgets = []
+        pos = ttk.Frame(self)
+        pos.pack(fill="x", pady=(4, 0))
         self.readouts, self.entries = {}, {}
-        for row, axis in enumerate(("x", "y")):
-            ttk.Label(grid, text=axis.upper(), width=2).grid(row=row, column=0, sticky="w")
-            ro = ttk.Label(grid, text="—", width=10, relief="sunken", anchor="e")
-            ro.grid(row=row, column=1, padx=2, pady=1)
-            ttk.Label(grid, text="µm").grid(row=row, column=2)
-            e = ttk.Entry(grid, width=10)
-            e.grid(row=row, column=3, padx=4)
+        for col, axis in enumerate(("x", "y")):
+            ttk.Label(pos, text=axis.upper(), width=2).grid(row=0, column=3 * col, sticky="w",
+                                                            padx=(0 if col == 0 else 12, 0))
+            ro = ttk.Label(pos, text="—", width=10, relief="sunken", anchor="e")
+            ro.grid(row=0, column=3 * col + 1, padx=2, pady=1)
+            ttk.Label(pos, text="µm").grid(row=0, column=3 * col + 2)
+            self.readouts[axis] = ro
+            ToolTip(ro, lambda: self._info_text())
+
+        # ---- behind the ⚙ ----
+        self.settings = ttk.LabelFrame(self, text="Settings", padding=(6, 2, 6, 6))
+        self._settings_shown = False
+        self.move_widgets = []
+        grid = ttk.Frame(self.settings)
+        grid.pack(fill="x")
+        for col, axis in enumerate(("x", "y")):
+            ttk.Label(grid, text=f"Set {axis.upper()}").grid(row=0, column=3 * col, sticky="w",
+                                                             padx=(0 if col == 0 else 12, 0))
+            e = ttk.Entry(grid, width=9)
+            e.grid(row=0, column=3 * col + 1, padx=4)
             e.bind("<Return>", lambda ev, a=axis: self.set_axis(a))
             b = ttk.Button(grid, text="Set", width=5, command=lambda a=axis: self.set_axis(a))
-            b.grid(row=row, column=4)
-            self.readouts[axis], self.entries[axis] = ro, e
+            b.grid(row=0, column=3 * col + 2)
+            self.entries[axis] = e
             self.move_widgets += [e, b]
 
-        steps = ttk.Frame(self)
+        steps = ttk.Frame(self.settings)
         steps.pack(fill="x", pady=(4, 0))
         ttk.Label(steps, text="Step (µm)").pack(side="left")
         self.step_e = ttk.Entry(steps, width=7)
@@ -132,13 +163,10 @@ class MicrostagePanel(ttk.Frame):
             b = ttk.Button(steps, text=text, width=3, command=lambda a=axis, s=sign: self.step(a, s))
             b.pack(side="left", padx=1)
             self.move_widgets.append(b)
-        # With a cryostat there are three of these, so they get their own row.
-        goto_row = steps
-        if self.cryo is not None:
-            goto_row = ttk.Frame(self)
-            goto_row.pack(fill="x", pady=(4, 0))
+        goto_row = ttk.Frame(self.settings)
+        goto_row.pack(fill="x", pady=(4, 0))
         self.home_btn = ttk.Button(goto_row, text="Home", width=6, command=self.home)
-        self.home_btn.pack(side="left", padx=(8 if goto_row is steps else 0, 1))
+        self.home_btn.pack(side="left", padx=(0, 1))
         self.center_btn = ttk.Button(goto_row, text="Center", width=7, command=self.center)
         self.center_btn.pack(side="left", padx=1)
         self.move_widgets += [self.home_btn, self.center_btn]
@@ -149,20 +177,17 @@ class MicrostagePanel(ttk.Frame):
             self.cryo_center_btn.pack(side="left", padx=1)
             self.move_widgets.append(self.cryo_center_btn)
 
-        bottom = ttk.Frame(self)
+        bottom = ttk.Frame(self.settings)
         bottom.pack(fill="x", pady=(4, 0))
         self.keys_var = tk.BooleanVar(value=False)
-        self.keys_chk = ttk.Checkbutton(bottom, text=("Arrow keys" if self.cryo is not None else "Arrow keys (click this box first)"), variable=self.keys_var)
+        self.keys_chk = ttk.Checkbutton(bottom, text="Arrow keys", variable=self.keys_var)
         self.keys_chk.pack(side="left")
         self.move_widgets.append(self.keys_chk)
-        self.js_cfg = dict(self.cfg.get("joystick") or {})  # micrometer step sizes
         if self.jc is not None:
+            # The chip in the top row sets this; kept for the joystick hand-over.
             self.js_var = tk.BooleanVar(value=False)  # set at launch by joystick_control
-            self.js_chk = ttk.Checkbutton(bottom, text="Joystick", variable=self.js_var,
-                                          command=self._js_toggled)
-            self.js_chk.pack(side="left", padx=(8, 0))
-            self.move_widgets.append(self.js_chk)
             self.jc.register("micrometers", self._js_tick, self._js_released, self._js_activate)
+            self.after(500, self._js_chip_tick)
         if self.cryo is not None:
             self.z_btn = ttk.Button(bottom, text="Z...", width=4, command=self.ask_z)
             self.z_btn.pack(side="right")
@@ -173,7 +198,7 @@ class MicrostagePanel(ttk.Frame):
         self.js_speed = ttk.Label(self, foreground=C.muted)
         self._js_speed_txt = None
         self.note = ttk.Label(self, foreground=C.muted, wraplength=int(380 * scale), justify="left")
-        self.note.pack(anchor="w", pady=(2, 0))
+        self._note_info = ""
         lim = self.limits
         if lim:
             self.limits_text = (f"Limits X {lim.get('x_min', 0):g}–{lim.get('x_max', 0):g}, "
@@ -181,13 +206,74 @@ class MicrostagePanel(ttk.Frame):
         else:
             self.limits_text = ""
 
+    def toggle_settings(self):
+        self._settings_shown = not self._settings_shown
+        if self._settings_shown:
+            self.settings.pack(fill="x", pady=(4, 0), before=self.note if self.note.winfo_manager() else None)
+            self.gear_btn.config(relief="sunken")
+        else:
+            self.settings.pack_forget()
+            self.gear_btn.config(relief="flat")
+
+    def _info_text(self):
+        parts = [self._note_info, self._cryo_text(), self.limits_text,
+                 "Locked: no moves from buttons, arrow keys, joystick or Home." if self.locked else ""]
+        return "\n".join(p for p in dict.fromkeys(parts) if p) or "XY micrometer position"
+
+    def _show_note(self, text, color=None, bold=False):
+        """The line under the position: only for warnings and an unhomed stage."""
+        if not text:
+            self.note.pack_forget()
+            return
+        self.note.configure(text=text, foreground=color or C.muted,
+                            font=("TkDefaultFont", 9, "bold") if bold else "TkDefaultFont")
+        if not self.note.winfo_manager():
+            self.note.pack(anchor="w", pady=(2, 0))
+
+    def _js_cycle(self):
+        """Joystick chip: micrometers -> piezos -> off -> micrometers."""
+        owner = self.jc.owner
+        stage = getattr(self, "piezo_panel", None)
+        if owner is None:
+            self.js_var.set(True)
+            self._js_toggled()
+        elif owner == "micrometers" and stage is not None and hasattr(stage, "js_var"):
+            stage.js_var.set(True)
+            stage._js_toggled()
+        else:
+            if owner == "piezos" and stage is not None and hasattr(stage, "js_var"):
+                stage.js_var.set(False)
+                stage._js_toggled()
+            elif owner == "micrometers":
+                self.js_var.set(False)
+                self._js_toggled()
+            else:
+                self.jc.release(owner)
+        self._js_chip_show()
+
+    def _js_chip_show(self):
+        if self.js_chip is None:
+            return
+        owner = self.jc.owner
+        text = {"micrometers": "Joystick: Micrometers", "piezos": "Joystick: Piezos"}.get(owner, "Joystick: off")
+        if self.js_chip.cget("text") != text:
+            on = owner is not None
+            self.js_chip.configure(text=text, bg=C.accent if on else C.button,
+                                   fg=("#000000" if C.dark else "white") if on else C.text,
+                                   activebackground=C.accent if on else C.button)
+
+    def _js_chip_tick(self):
+        if self._closing:
+            return
+        self._js_chip_show()
+        self.after(400, self._js_chip_tick)
+
     def _warn(self, text):
         """A refused move or other problem: shown in bold red so it isn't missed.
         The next normal update (_refresh) puts the note back to gray."""
-        self.note.configure(text=text, foreground=RED, font=("TkDefaultFont", 9, "bold"))
+        self._show_note(text, RED, bold=True)
 
     def _refresh(self):
-        self.note.configure(foreground=C.muted, font="TkDefaultFont")
         if self.locked:
             self.lock_btn.config(text="Locked", bg=AMBER, activebackground=AMBER,
                                 fg="#000000", activeforeground="#000000")  # dark text on amber in both themes
@@ -222,12 +308,10 @@ class MicrostagePanel(ttk.Frame):
             self.state_lbl.configure(text="Not homed", fg=ORANGE)
         else:
             self.state_lbl.configure(text="Ready", fg=GREEN)
-        if self.locked:
-            self.note.configure(text="Locked: no moves from buttons, arrow keys or Home.")
-        elif not self.homed:
-            self.note.configure(text="Not homed: press Home to find (0, 0). Set and Center need it.")
+        if not self.homed and not self.locked:
+            self._show_note("Not homed: press Home (under ⚙) to find (0, 0). Set and Center need it.", ORANGE)
         else:
-            self.note.configure(text=self._cryo_text() or self.limits_text)
+            self._show_note("")
 
     def _cryo_text(self):
         if not self.cryo_on:
@@ -513,7 +597,7 @@ class MicrostagePanel(ttk.Frame):
         else:
             self.js_speed.configure(text=txt)
             if not self.js_speed.winfo_ismapped():
-                self.js_speed.pack(anchor="w", before=self.note)
+                self.js_speed.pack(anchor="w")
 
     def _js_released(self, reason):
         self.js_var.set(False)

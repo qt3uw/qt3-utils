@@ -12,8 +12,8 @@ QT3MICROSCOPE:
     - {key: power, label: "P obj"}
     - {key: counts, label: "Scope - SPCM"}
     - {key: piezo, label: "Piezo"}
-    - {key: flippers, label: "Flippers"}
-    - {key: camera, label: "Camera"}
+    - {key: flippers, label: "Flippers", problems_only: true}  # shown only on a problem (2026-12-02)
+    - {key: camera, label: "Camera", problems_only: true}
 
   # Measurement tabs in the middle.
   # No PLE tab on the VQLM (Kendall, 2026-11-06).
@@ -26,7 +26,7 @@ QT3MICROSCOPE:
 
   # Drawer sections, top to bottom. open: starts unfolded.
   drawer:
-    - {key: laser, label: "Laser (QICK-DAWG)", open: true}
+    - {key: laser, label: "Laser", open: false}  # ON/OFF toggle is in the header
     - {key: flippers, label: "Flip mirrors", open: true}
     - {key: power, label: "Power at objective", open: true}
     - {key: stage, label: "Stage (piezos)", open: false}

@@ -30,7 +30,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from qt3utils.applications.qt3microscope.theme import C
-from qt3utils.applications.qt3microscope.widgets import ToolTip
+from qt3utils.applications.qt3microscope.widgets import StatusLine, ToolTip
 
 logger = logging.getLogger(__name__)
 
@@ -216,24 +216,30 @@ class CalibrateTab:
         self._log_file = None
         self._log_last = 0.0
 
-        dark = ttk.LabelFrame(left, text="Dark (once per laser and gain)")
+        # Dark: one button and its value; the details are in the tooltips (2026-12-02).
+        dark = ttk.Frame(left)
         dark.pack(fill="x", **pad)
-        drow = ttk.Frame(dark)
-        drow.pack(fill="x", padx=6, pady=4)
-        self.btn_dark = ttk.Button(drow, text="Measure Dark", command=self.measure_dark)
+        self._dark_frame = dark
+        self.btn_dark = ttk.Button(dark, text="Take dark", command=self.measure_dark)
         self.btn_dark.pack(side="left")
-        self.lbl_dark = _Label(drow, text="not measured", fg=C.muted, justify="left", wraplength=self.px(330))
+        self.lbl_dark = _Label(dark, text="not measured", fg=C.muted, justify="left")
         self.lbl_dark.pack(side="left", padx=6)
+        self._dark_tip = ""
+        ToolTip(self.lbl_dark, lambda: self._dark_tip or "Dark: once per laser and gain.")
         ToolTip(self.btn_dark, lambda: (
-            "Turns the laser off with the laser panel, reads the dark (photodiode and meter), and turns it "
-            "back on. Read + Add does this by itself the first time." if self._dark_laser() is not None else
-            "Laser off or blocked before the beam sampler, room lights as during use (not the sensor "
-            "covered). Waits for the meter to settle."))
+            "Dark, once per laser and gain. Turns the laser off with the laser panel, reads the dark "
+            "(photodiode and meter), and turns it back on. Read + Add does this by itself the first time."
+            if self._dark_laser() is not None else
+            "Dark, once per laser and gain. Laser off or blocked before the beam sampler, room lights as "
+            "during use (not the sensor covered). Waits for the meter to settle."))
 
         pts = ttk.LabelFrame(right, text="Points")
         pts.pack(fill="both", expand=True, padx=(4, 10), pady=4)
+        # The hint is no longer shown as text: it is the Read + Add tooltip, and
+        # the status bar shows it while something blocks or is running.
         self.lbl_hint = _Label(pts, text="", fg=C.muted, justify="left", anchor="w", wraplength=self.px(560))
-        self.lbl_hint.pack(fill="x", padx=6, pady=(4, 0))
+        self._msg = StatusLine(getattr(self.panel, "hub", None), "Power calibration")
+        self._last_hint = ""
         add = ttk.Frame(pts)
         add.pack(fill="x", padx=6, pady=4)
         ttk.Label(add, text="Power at objective (mW)").pack(side="left")
@@ -244,6 +250,7 @@ class CalibrateTab:
         self.btn_add = tk.Button(add, text="Read + Add", bg=C.go, fg="white", activebackground=C.go,
                                  activeforeground="white", disabledforeground=C.faint, command=self.add_point)
         self.btn_add.pack(side="left", padx=4)
+        ToolTip(self.btn_add, lambda: self.lbl_hint.cget("text") or "Read the meter and the photodiode, and add a point.")
         self.btn_delete = ttk.Button(add, text="Delete Selected", command=self.delete_selected)
         self.btn_delete.pack(side="left", padx=4)
         self.lbl_last = _Label(add, text="", fg=C.muted)
@@ -274,6 +281,8 @@ class CalibrateTab:
         self.btn_new.pack(side="right", padx=6)
         self.lbl_status = _Label(bottom, text="", fg=C.muted, anchor="w", justify="left")
         self.lbl_status.pack(side="left", fill="x")
+        self._status_tip = ""
+        ToolTip(self.lbl_status, lambda: self._status_tip)
 
     # -- detector and points ---------------------------------------------------
     def _pick_detector(self):
@@ -390,6 +399,7 @@ class CalibrateTab:
             self.btn_new.configure(state="disabled")
             self.lbl_hint.config(text="Sweep running.", fg=C.muted)
             self._update_sweep_buttons()
+            self._show_sweep_section()
             return
         self.btn_new.configure(state="normal")
         self._update_sweep_buttons(blocked)
@@ -406,18 +416,42 @@ class CalibrateTab:
         else:
             hint = ("Change only the power (e.g. the filter wheel), then Read + Add. 3-5 levels per wavelength.")
         self.lbl_hint.config(text=hint, fg=C.red if blocked and "points are for" in blocked else C.muted)
+        self._post_hint(hint, important=bool(blocked and "points are for" in blocked) or self._busy is not None)
         source = f"adding to {self.base_path.name}" if self.base_path else "new calibration"
-        self.lbl_status.config(text=f"{len(self.points.points)} points, {source}"
-                                    + (" (unsaved)" if self.dirty else ""))
+        self._status_tip = f"{len(self.points.points)} points, {source}" + (" (unsaved)" if self.dirty else "")
+        self.lbl_status.config(text=f"{len(self.points.points)} points" + (", unsaved" if self.dirty else ""),
+                               fg=C.orange if self.dirty else C.muted)
+        self._show_sweep_section()
+
+    def _post_hint(self, hint, important):
+        """Send a hint to the status bar once (not every tick), when it matters."""
+        if hint != self._last_hint:
+            self._last_hint = hint
+            if important:
+                self._msg.set(hint)
+
+    def _show_sweep_section(self):
+        """The SuperK sweep only shows while the detector sees the SuperK."""
+        frm = getattr(self, "_sweep_frame", None)
+        if frm is None:
+            return
+        want = self._sweep is not None or self.panel._superk_follows(self.name())
+        if want and not frm.winfo_ismapped() and frm.winfo_manager() == "":
+            frm.pack(fill="x", padx=10, pady=4, after=self._dark_frame)
+        elif not want and frm.winfo_manager() != "":
+            frm.pack_forget()
 
     def _show_dark(self):
         d = self.dark.get(self.current_key())
         if d is None:
             self.lbl_dark.config(text="not measured")
+            self._dark_tip = ""
             return
         v, m = d
-        self.lbl_dark.config(text=f"{v * 1000:+.2f} mV" + (f", meter {m * 1000:+.3g} µW (subtracted)"
-                                                           if m is not None else ""))
+        self.lbl_dark.config(text=f"{v * 1000:+.2f} mV")
+        self._dark_tip = (f"Photodiode dark {v * 1000:+.2f} mV" +
+                          (f", meter dark {m * 1000:+.3g} µW (subtracted from meter readings)" if m is not None
+                           else "") + f" for {self.describe_key(self.current_key())}.")
 
     def _fill_tree(self):
         self.tree.delete(*self.tree.get_children())
@@ -793,7 +827,7 @@ class CalibrateTab:
     def _build_sweep(self):
         settings = self.cal.load_settings()
         frm = ttk.LabelFrame(self._left, text="Automatic sweep (SuperK + power meter)")
-        frm.pack(fill="x", padx=10, pady=4)
+        self._sweep_frame = frm
         r1 = ttk.Frame(frm)
         r1.pack(fill="x", padx=6, pady=(4, 2))
         ttk.Label(r1, text="Wavelengths (nm)").pack(side="left")
@@ -1081,6 +1115,7 @@ class CalibrateTab:
         self.panel._load_newest()
         self.panel._refresh_status()
         self.lbl_last.config(text=f"saved {path.name}")
+        self._msg.set(f"Saved {len(self.points.points)} points to {path}")
         self.refresh()
 
     def close(self):

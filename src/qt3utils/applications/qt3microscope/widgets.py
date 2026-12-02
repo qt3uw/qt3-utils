@@ -18,10 +18,16 @@ HEADER_BG = "#c9c9c9"
 
 
 class StatusChip(tk.Frame):
-    """One item in the status strip: a colored dot, a label and a value."""
+    """One item in the status strip: a colored dot, a label and a value.
 
-    def __init__(self, parent, label):
+    problems_only: the chip shows only while its color is orange or red
+    (on_visibility is called so the strip can lay itself out again)."""
+
+    def __init__(self, parent, label, problems_only=False):
         super().__init__(parent, bd=1, relief="groove", padx=6, pady=2)
+        self.problems_only = problems_only
+        self.wanted = not problems_only
+        self.on_visibility = None
         # The dot is drawn, so it can be split in two colors (e.g. laser
         # state unknown, last known ON: half yellow, half green).
         size = int(round(11 * max(1.0, self.winfo_fpixels("1i") / 96.0)))
@@ -52,6 +58,12 @@ class StatusChip(tk.Frame):
         """color2: a second color for the other half of the dot."""
         self.value.config(text=value)
         self._draw(color, color2)
+        if self.problems_only:
+            wanted = color in (ORANGE, RED) or color2 in (ORANGE, RED)
+            if wanted != self.wanted:
+                self.wanted = wanted
+                if self.on_visibility:
+                    self.on_visibility()
 
 
 class CollapsibleSection(tk.Frame):
@@ -88,6 +100,16 @@ class CollapsibleSection(tk.Frame):
             self.pop_btn.pack(side="right", padx=(0, 4))
         self.summary = tk.Label(self.header, text="—", bg=HEADER_BG)
         self.summary.pack(side="right", padx=6)
+        # Red warning mark, shown only while something is wrong (set_alert).
+        self.alert = tk.Label(self.header, text="⚠", bg=HEADER_BG, fg=C.red,
+                              font=("TkDefaultFont", 10, "bold"))
+        self._alert_text = ""
+        ToolTip(self.alert, lambda: self._alert_text)
+        self.alert.bind("<Button-1>", lambda e: self.set_open(True))
+        # Settings gear (made by settings()): set-once controls live behind it.
+        self.gear_btn = None
+        self._settings = None
+        self._settings_shown = False
         # Room for a quick-action button (Laser ON/OFF etc.) added by a panel.
         self.quick = tk.Frame(self.header, bg=HEADER_BG)
         self.quick.pack(side="right")
@@ -135,9 +157,10 @@ class CollapsibleSection(tk.Frame):
 
     def flash(self, times=3, on_ms=220, off_ms=160):
         """Blink the header a few times to draw the eye to this section."""
-        widgets = [self.header, self.arrow, self.title, self.summary, self.quick]
-        if self.pop_btn is not None:
-            widgets.append(self.pop_btn)
+        widgets = [self.header, self.arrow, self.title, self.summary, self.quick, self.alert]
+        for b in (self.pop_btn, self.gear_btn):
+            if b is not None:
+                widgets.append(b)
         if getattr(self, "_flashing", False):
             return
         self._flashing = True
@@ -160,12 +183,84 @@ class CollapsibleSection(tk.Frame):
             self.after(on_ms if on else off_ms, lambda: step(n + 1))
         step(0)
 
+    def settings(self, title="Settings"):
+        """The frame for this section's set-once controls (connect, gain,
+        dichroic, ...). Hidden until the ⚙ in the header is clicked; the gear
+        appears the first time this is called."""
+        if self._settings is None:
+            self._settings = ttk.LabelFrame(self.body, text=title, padding=(6, 2, 6, 6))
+            self.gear_btn = tk.Button(self.header, text="⚙", width=2, padx=0, pady=0, bd=1,
+                                      relief="flat", bg=HEADER_BG, activebackground=C.header_active,
+                                      cursor="hand2", command=self.toggle_settings)
+            self.gear_btn.pack(side="right", padx=(0, 2), before=self.summary)
+            ToolTip(self.gear_btn, f"Show or hide the {self.title_text} settings")
+        return self._settings
+
+    def toggle_settings(self):
+        self.show_settings(not self._settings_shown)
+
+    def show_settings(self, show=True):
+        if self._settings is None:
+            return
+        self._settings_shown = bool(show)
+        if show:
+            kids = [w for w in self.body.pack_slaves() if w is not self._settings]
+            if kids:
+                self._settings.pack(fill="x", pady=(0, 6), before=kids[0])
+            else:
+                self._settings.pack(fill="x", pady=(0, 6))
+            self.gear_btn.config(relief="sunken", bg=C.header_active)
+            self.set_open(True)
+        else:
+            self._settings.pack_forget()
+            self.gear_btn.config(relief="flat", bg=HEADER_BG)
+
+    def set_alert(self, text=None):
+        """Show (text) or clear (None) the red ⚠ in the header; the text is its tooltip."""
+        self._alert_text = text or ""
+        if text:
+            if not self.alert.winfo_ismapped():
+                self.alert.pack(side="right", padx=(0, 4), before=self.summary)
+        else:
+            self.alert.pack_forget()
+
     def _refresh(self):
         self.arrow.config(text="▼" if self._open else "▶")
         if self._open:
             self.body.pack(fill="x")
         else:
             self.body.pack_forget()
+
+
+class StatusLine:
+    """Stands in for a panel's old message line: each message goes to the
+    status bar at the bottom of the window and to the Log. A message with
+    "failed", "error" or "could not" in it also puts a red ⚠ on the
+    section header until the next ordinary message."""
+
+    PROBLEM_WORDS = ("failed", "error", "could not", "lost", "not answering", "stopped answering",
+                     "must be", "too small", "too large", "larger than", "busy:", "can't")
+
+    def __init__(self, hub, source, section=None):
+        self.hub, self.source, self.section = hub, source, section
+        self._text = ""
+
+    def get(self):
+        return self._text
+
+    def set(self, text, level=None):
+        text = str(text or "").strip()
+        self._text = text
+        if not text:
+            return
+        low = text.lower()
+        if level is None:
+            level = "warning" if any(w in low for w in self.PROBLEM_WORDS) else "info"
+        post = getattr(self.hub, "post", None)
+        if post is not None:
+            post(self.source, text, level)
+        if self.section is not None:
+            self.section.set_alert(text if level in ("warning", "error") else None)
 
 
 class ScrollableFrame(ttk.Frame):

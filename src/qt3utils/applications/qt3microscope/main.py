@@ -43,7 +43,7 @@ if __package__ in (None, ""):  # run as a plain script: put .../src on the path
 from qt3utils.applications.qt3microscope import console
 from qt3utils.applications.qt3microscope.hub import Hub
 from qt3utils.applications.qt3microscope.widgets import (CollapsibleSection, ScrollableFrame,
-                                                         StatusChip, XYMicrometerBox)
+                                                         StatusChip, ToolTip, XYMicrometerBox)
 from qt3utils.applications.qt3microscope import prefs as prefs_mod
 from qt3utils.applications.qt3microscope import theme
 from qt3utils.applications.qt3microscope.theme import C
@@ -184,13 +184,24 @@ class MicroscopeWindow:
     def _build_status_strip(self):
         strip = tk.Frame(self.window, bd=1, relief="raised", padx=6, pady=4)
         strip.pack(side="top", fill="x")
+        self.chip_order = []
         for item in self.profile.get("status", []):
             if item.get("hidden"):  # hidden: true leaves the chip out
                 continue
-            chip = StatusChip(strip, item["label"])
-            chip.pack(side="left", padx=3)
+            # problems_only: true shows the chip only while it is orange or red
+            # (its value is already in the drawer).
+            chip = StatusChip(strip, item["label"], problems_only=bool(item.get("problems_only")))
+            chip.on_visibility = self._repack_chips
             self.chips[item["key"]] = chip
-        tk.Label(strip, text=f"Setup: {self.setup}", fg=C.muted).pack(side="right", padx=6)
+            self.chip_order.append(chip)
+        self._repack_chips()
+
+    def _repack_chips(self):
+        for chip in self.chip_order:
+            chip.pack_forget()
+        for chip in self.chip_order:
+            if chip.wanted:
+                chip.pack(side="left", padx=3)
 
     # ----- middle ----------------------------------------------------------
     def _build_body(self):
@@ -252,7 +263,7 @@ class MicroscopeWindow:
                                    start_open=self._start_open("scope", True),
                                    on_popout=lambda: self.toggle_popout("scope"),
                                    back_text="↙ Back to main window")
-        scope.pack(side="left", fill="x", expand=True, anchor="s")
+        scope.pack(side="left", fill="both", expand=True, anchor="s")
         ttk.Label(scope.body, text="Count rate and trace go here (scope step).",
                   foreground=C.muted).pack(anchor="w", pady=30)
         self.sections["scope"] = scope
@@ -270,7 +281,9 @@ class MicroscopeWindow:
             if self.xy_box is None:  # no hardware in the profile: layout only
                 self.xy_box = XYMicrometerBox(frame, start_locked=True)
             # Packed before the scope so the scope's plot can never squeeze it off screen.
-            self.xy_box.pack(side="right", anchor="s", before=scope)
+            # fill="y": the drag bar above the strip changes the height of the
+            # micrometer box together with the scope (Kendall, 2026-12-02).
+            self.xy_box.pack(side="right", fill="y", before=scope)
 
         # Log under the scope: what used to go to the terminal window. Folded
         # by default; its header counts errors and warnings.
@@ -304,8 +317,9 @@ class MicroscopeWindow:
         head = ttk.Frame(outer, padding=(8, 6))
         head.pack(fill="x")
         ttk.Label(head, text="Instruments", font=("TkDefaultFont", 10, "bold")).pack(side="left")
-        ttk.Button(head, text="Fold all", width=8, command=lambda: self._set_all(False)).pack(side="right")
-        ttk.Button(head, text="Open all", width=8, command=lambda: self._set_all(True)).pack(side="right", padx=4)
+        fold = ttk.Button(head, text="⇕", width=3, command=self._toggle_all)
+        fold.pack(side="right")
+        ToolTip(fold, "Fold all sections, or open all if they are all folded")
 
         scroll = ScrollableFrame(outer)
         scroll.pack(fill="both", expand=True)
@@ -367,6 +381,13 @@ class MicroscopeWindow:
         if getattr(self, "logo", None) is not None:  # always after the last section
             self.logo.pack_forget()
             self.logo.pack(pady=(self.px(18), self.px(12)))
+
+    def _toggle_all(self):
+        """⇕ in the drawer header: fold everything if anything is open, else open all."""
+        any_open = any(sec.is_open for key, sec in self.sections.items()
+                       if key not in ("scope", "log") and key not in self.popped
+                       and key in self.section_shown and self.section_shown[key].get())
+        self._set_all(not any_open)
 
     def _set_all(self, value):
         for key, sec in self.sections.items():
@@ -529,7 +550,7 @@ class MicroscopeWindow:
         note.destroy()
         sec.set_popped(False)
         if key == "scope":
-            sec.pack(side="left", fill="x", expand=True, anchor="s")
+            sec.pack(side="left", fill="both", expand=True, anchor="s")
             self.scope_grip.pack(side="top", fill="x", before=self.scope_frame)
             panel = getattr(self, "scope_panel", None)
             if panel is not None:
@@ -708,6 +729,8 @@ class MicroscopeWindow:
                     setattr(self, f"{key}_panel", panel)
                 except Exception as e:
                     self._panel_failed(key, e)
+        if getattr(self, "xy_box", None) is not None:
+            self.xy_box.piezo_panel = getattr(self, "stage_panel", None)  # for the joystick chip
         self._attach_scan_tabs(hw)
         self._attach_camera_tab(hw)
         self._attach_auto_mirrors()
@@ -910,11 +933,26 @@ class MicroscopeWindow:
 
     # ----- bottom ----------------------------------------------------------
     def _build_footer(self):
+        """Status bar: the setup name and the newest panel message (the
+        panels' own message lines were removed). The profile and log paths are
+        in the tooltip; every message is also in the Log."""
         foot = tk.Frame(self.window, bd=1, relief="sunken")
         foot.pack(side="bottom", fill="x", before=self.hpane)
         theme_name = "dark" if C.dark else "light"
-        tk.Label(foot, text=f"Profile: {self.profile_path}   ·   {theme_name} theme   ·   Log: {LOG_PATH}",
-                 fg=C.muted, font=("TkDefaultFont", 8)).pack(side="left", padx=6)
+        setup = tk.Label(foot, text=self.setup, fg=C.muted, font=("TkDefaultFont", 8, "bold"))
+        setup.pack(side="left", padx=(6, 4))
+        ToolTip(setup, f"Profile: {self.profile_path}\n{theme_name} theme\nLog: {LOG_PATH}")
+        self.status_msg = tk.Label(foot, text="", fg=C.muted, font=("TkDefaultFont", 8), anchor="w")
+        self.status_msg.pack(side="left", fill="x", expand=True)
+        ToolTip(self.status_msg, lambda: self._status_full or "Messages from the panels show here.")
+        self._status_full = ""
+        self.hub.on_message(self._show_status)
+
+    def _show_status(self, source, text, level):
+        line = f"{time.strftime('%H:%M:%S')}  {source}: {text}"
+        self._status_full = line
+        short = line if len(line) <= 160 else line[:157] + "..."
+        self.status_msg.config(text=short, fg=C.red if level in ("warning", "error") else C.muted)
 
 
 def parse_args(argv):

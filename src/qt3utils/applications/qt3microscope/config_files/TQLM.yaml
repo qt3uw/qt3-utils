@@ -14,8 +14,8 @@ QT3MICROSCOPE:
     - {key: counts, label: "Scope - SNSPD"}
     - {key: micrometers, label: "Micrometers"}
     - {key: piezo, label: "Piezo"}
-    - {key: flippers, label: "Flippers"}
-    - {key: camera, label: "Camera"}
+    - {key: flippers, label: "Flippers", problems_only: true}  # shown only on a problem (2026-12-02)
+    - {key: camera, label: "Camera", problems_only: true}
 
   # Measurement tabs in the middle.
   measurements: ["Camera", "Image scan", "XYZ Optimization", "Santec sweep"]
