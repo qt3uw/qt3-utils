@@ -88,9 +88,9 @@ QT3MICROSCOPE:
           # SuperK link (the panel's SuperK Connect button).
           superk: SuperK
       # The SuperK CHROMATUNE (the same laser as the TQLM's; its fiber output
-      # moves between the microscopes). host_ip: this PC's address on the
-      # laser's network (NOT YET KNOWN for the VQLM; the TQLM's is 3.3.44.52).
-      superk_connection: {host_ip: "3.3.44.52", laser_ip: "3.3.44.56"}
+      # moves between the microscopes). host_ip: this PC's address (VQLM 3.3.44.51) on the
+      # laser's network (the TQLM's is 3.3.44.52).
+      superk_connection: {host_ip: "3.3.44.51", laser_ip: "3.3.44.56"}
     # Stage drawer (formerly qdlmove; values from qdlmove_base.yaml).
     # Each axis builds its positioner from import_path/class_name/configure.
     # step: starting step size (µm) for arrow-key stepping.
