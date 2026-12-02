@@ -214,6 +214,15 @@ class CalibrateTab:
     def name(self):
         return self.var_det.get()
 
+    def _wl_blocked(self):
+        """True (and says so) while the white light mirror is in: the lasers are
+        blocked and the white light reaches the detector, so no dark or point."""
+        wl_in = getattr(self.panel, "_wl_in", None)
+        if wl_in is None or not wl_in(self.name()):
+            return False
+        self._msg.set("White light is in: flip it out (flip mirrors) before calibrating.")
+        return True
+
     def wavelength(self):
         return self.panel.wavelengths[self.name()]
 
@@ -755,6 +764,10 @@ class CalibrateTab:
         then(ok) runs after."""
         if self._busy:
             return
+        if self._wl_blocked():
+            if then is not None:
+                then(False)
+            return
         self._busy = "dark"
         key = self.current_key()
         laser = self._dark_laser()
@@ -831,6 +844,8 @@ class CalibrateTab:
     # -- points --------------------------------------------------------------------
     def add_point(self):
         if self._busy or self._sweep is not None or str(self.btn_add.cget("state")) == "disabled":
+            return
+        if self._wl_blocked():
             return
         typed = self.ent_power.get().strip()
         power = None
@@ -1004,6 +1019,8 @@ class CalibrateTab:
 
     def start_sweep(self):
         if self._busy or self._sweep is not None:
+            return
+        if self._wl_blocked():
             return
         self._update_state()
         if self.current_key() != self.key:
