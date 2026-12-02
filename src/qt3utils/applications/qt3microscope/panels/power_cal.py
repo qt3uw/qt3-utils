@@ -281,6 +281,12 @@ class CalibratedPowerPanel:
         fixed = (self._det_cfg(name).get("fixed_wavelength_nm") or {}).get(self.laser_of(name))
         return float(fixed) if fixed else None
 
+    def linewidth_of(self, name):
+        """Linewidth used in the conversion: 0 for a fixed-wavelength laser (532 nm), else the box's value."""
+        if self._fixed_wavelength(name):
+            return 0.0
+        return self.linewidths.get(name, 0.0)
+
     def _laser_wavelength(self, name):
         """The wavelength for the laser this detector sees now: fixed, else the last one used with it."""
         fixed = self._fixed_wavelength(name)
@@ -300,7 +306,7 @@ class CalibratedPowerPanel:
         return [float(c) for c in fb], self._fixed_wavelength(name) or self.wavelengths[name]
 
     def to_mw(self, name, volts):
-        wl, lw = self.wavelengths[name], self.linewidths.get(name, 0.0)
+        wl, lw = self.wavelengths[name], self.linewidth_of(name)
         fb = self._fallback(name)
         if fb is not None:
             coeffs, fb_wl = fb
@@ -353,7 +359,7 @@ class CalibratedPowerPanel:
 
     def conversion_text(self, name):
         det = self.cals[name]
-        wl, lw = self.wavelengths[name], self.linewidths.get(name, 0.0)
+        wl, lw = self.wavelengths[name], self.linewidth_of(name)
         k, offset = det.factor_and_offset(wl)
         k *= det.band_factor(wl, lw)
         t_path = self.path_model.transmission(name, wl, linewidth_nm=lw)

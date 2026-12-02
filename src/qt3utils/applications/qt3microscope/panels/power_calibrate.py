@@ -646,7 +646,7 @@ class CalibrateTab:
     def _path_ok(self, quiet=False):
         name, wl = self.name(), self.wavelength()
         path = self.installed()
-        t_path = self.panel.path_model.transmission(name, wl, path, self.panel.linewidths.get(name, 0.0))
+        t_path = self.panel.path_model.transmission(name, wl, path, self.panel.linewidth_of(name))
         if t_path < self.cal.MIN_PATH_TRANSMISSION:
             if not quiet:
                 messagebox.showerror("Read + Add", f"Only {t_path * 100:.2f}% of the {name} beam reaches the "
@@ -660,7 +660,7 @@ class CalibrateTab:
         then call then(added: bool). quiet: report problems in the sweep line instead of dialogs."""
         name, wl, key = self.name(), self.wavelength(), self.key
         path = self.installed()
-        lw = self.panel.linewidths.get(name, 0.0)
+        lw = self.panel.linewidth_of(name)
         use_meter = power is None
         if use_meter:
             self.meter.start_capture()
