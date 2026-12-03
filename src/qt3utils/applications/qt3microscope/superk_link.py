@@ -76,6 +76,8 @@ class SuperKLink:
         listen = conn.pop("listen", True)
         self.peer_port = int(conn.pop("peer_port", 50557))
         sim = str(conn.get("laser_ip", "")).upper() == "SIM"
+        self.laser_ip = None if sim else str(conn.get("laser_ip", "3.3.44.56"))
+        self.laser_port = int(conn.get("laser_port", 10001))
         self.control = (superk.SimulatedSuperKFilterControl if sim else superk.SuperKFilterControl)(conn)
         self.state = None
         self.error = ""
@@ -94,7 +96,8 @@ class SuperKLink:
         self.listener = None
         if self.peer and listen:
             from qt3utils.applications.qt3microscope import superk_peer
-            self.listener = superk_peer.PeerListener(lambda: dict(self._snapshot), port=self.peer_port)
+            self.listener = superk_peer.PeerListener(lambda: dict(self._snapshot), port=self.peer_port,
+                                                     laser_ip=self.laser_ip, laser_port=self.laser_port)
             if self.listener.start():
                 self._widget.after(PEER_TICK_MS, self._peer_tick)
             else:
@@ -200,7 +203,7 @@ class SuperKLink:
         self._retried = False
         self.retrying = False
         if not self.peer:
-            self._open()
+            self._open_unless_control()
             return
         self.status, self.error = "checking", ""
         self._notify()
@@ -208,12 +211,34 @@ class SuperKLink:
         def got(reply):
             if self.status != "checking":
                 return  # disconnected meanwhile
-            self.peer_control = bool(reply and reply.get("control_running"))
+            # Prefer "CONTROL is connected to the SuperK" over "CONTROL is open" (older peers send only that).
+            holds = reply.get("control_holds") if reply else None
+            self.peer_control = bool(holds) if holds is not None else bool(reply and reply.get("control_running"))
             if reply and reply.get("holds"):
                 self._set_held()
+            elif holds:  # CONTROL there is connected: don't knock (the slider still can)
+                self._set_blocked("control_peer", self._control_peer_text(sure=True))
             else:
-                self._open()
+                self._open_unless_control()
         self._ask_peer({"op": "status"}, got)
+
+    def _open_unless_control(self):
+        """Connect, unless NKT CONTROL on this PC is connected to the SuperK (then say so
+        without trying, so CONTROL's link is not disturbed)."""
+        from qt3utils.applications.qt3microscope import superk_peer
+        if superk_peer.control_holds(self.laser_ip, self.laser_port):
+            self._set_blocked("control_here", self._control_here_text())
+        else:
+            self._open()
+
+    @staticmethod
+    def _control_here_text():
+        return ("NKT CONTROL on this PC holds the SuperK. Click Show CONTROL, close its "
+                "Ethernet connection (or CONTROL), then Connect again.")
+
+    def _control_peer_text(self, sure=False):
+        return (f"NKT CONTROL on the {self.peer_name} holds the SuperK{'' if sure else ' (or it is off)'}. "
+                "Close CONTROL there, or slide to try to take it.")
 
     def _set_held(self):
         self.status, self.held_by = "held", self.peer_name
@@ -262,7 +287,8 @@ class SuperKLink:
         box = {}
 
         def work():
-            box["here"] = superk_peer.control_running()
+            holds = superk_peer.control_holds(self.laser_ip, self.laser_port)
+            box["here"] = holds if holds is not None else superk_peer.control_running()
 
         t = threading.Thread(target=work, name="superk-control-check", daemon=True)
         t.start()
@@ -274,13 +300,9 @@ class SuperKLink:
             if self.status != "connecting":
                 return
             if box.get("here"):
-                self._set_blocked("control_here",
-                                  "NKT CONTROL on this PC holds the SuperK. Click Show CONTROL, close its "
-                                  "Ethernet connection (or CONTROL), then Connect again.")
+                self._set_blocked("control_here", self._control_here_text())
             elif self.peer_control:
-                self._set_blocked("control_peer",
-                                  f"NKT CONTROL on the {self.peer_name} holds the SuperK (or it is off). "
-                                  f"Close CONTROL there, or slide to try to take it.")
+                self._set_blocked("control_peer", self._control_peer_text())
             elif not getattr(self, "_retried", True):
                 # Right after CONTROL lets go the first try often fails and the second works
                 # (TQLM 2026-12-03): try once more before saying it is off.

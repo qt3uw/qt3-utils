@@ -12,8 +12,8 @@ SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on bot
     CLOSED (yellow, emission on, shutter closed): opens the shutter -> ON.
   "Laser off" in the body turns emission off.
 - Body: center wavelength, linewidth (filter bandwidth), output power (mW, the
-  front panel's power, as a box and a slider spanning 0 to the most it can
-  give at this λ/Δλ) and rep rate
+  front panel's power, as a box and a slider over the range NKT CONTROL offers:
+  the most it can give at this λ/Δλ down to 16 dB below that) and rep rate
   (seed rate / pulse picker ratio, with its period); each with Set and read
   back. A "check interlock" warning, and the watchdog time.
 - ⚙ (shown by itself while not connected): Connect / Disconnect. Connect says why
@@ -41,7 +41,14 @@ CENTER_MIN_NM, CENTER_MAX_NM = 400.0, 1000.0
 BW_MIN_NM, BW_MAX_NM = 5.0, 50.0
 YELLOW = "#e6c200"
 BLUE = "#1864ab"  # header Connect button (not connected)
-SETTLE_MS = 2000  # after emission comes on, before the shutter opens
+SETTLE_MS = 2000
+# NKT CONTROL's power range is 16 dB below the most the SuperK can give at this λ/Δλ
+# (901 nm, 10.7 nm: 0.139610-5.557960 mW = exactly 16.000 dB, Kendall 2026-12-03).
+POWER_RANGE_DB = 16.0
+
+
+def min_power_mw(max_mw):
+    return max_mw * 10 ** (-POWER_RANGE_DB / 10)  # after emission comes on, before the shutter opens
 # Pulse picker ratios offered in the rep rate list (any rate can be typed).
 RATIOS = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 26, 32, 39, 52, 64, 78, 104, 128, 156, 208, 260, 312, 390, 520)
 
@@ -174,13 +181,14 @@ class SuperKPanel:
         self.p_btn = ttk.Button(grid, text="Set", width=4, command=self.set_power)
         self.p_btn.grid(row=1, column=5, sticky="e", padx=(4, 0))
         ToolTip(self.p_btn, "Output power setpoint in mW (the front panel's power), read back. The laser "
-                "ignores a setpoint it can't reach: 'max' is what it can give at this wavelength and linewidth.")
+                "ignores a setpoint it can't reach: the range shown is what NKT CONTROL offers at this wavelength "
+                "and linewidth.")
 
         # Row 2: power slider over the range the SuperK can give at this λ/Δλ (Kendall
         # 2026-12-02). Dragging shows the value in the box; letting go sets it.
         bar = ttk.Frame(grid)
         bar.grid(row=2, column=1, columnspan=5, sticky="ew", padx=(4, 0), pady=(0, 2))
-        self.pmin_lbl = tk.Label(bar, text="0", fg=C.muted, font=("TkDefaultFont", 8))
+        self.pmin_lbl = tk.Label(bar, text="", fg=C.muted, font=("TkDefaultFont", 8))
         self.pmin_lbl.pack(side="left")
         self.p_var = tk.DoubleVar(value=0.0)
         self.p_scale = ttk.Scale(bar, from_=0.0, to=1.0, orient="horizontal", variable=self.p_var,
@@ -189,8 +197,8 @@ class SuperKPanel:
         self.prange_lbl = tk.Label(bar, text="", fg=C.muted, font=("TkDefaultFont", 8))
         self.prange_lbl.pack(side="left")
         self.p_scale.bind("<ButtonRelease-1>", lambda e: self._slider_released())
-        ToolTip(self.p_scale, lambda: "Output power: drag, then let go to set it. The bar spans 0 to the most the "
-                f"SuperK can give at {self._range_text()}. Type an exact value in the box above.")
+        ToolTip(self.p_scale, lambda: "Output power: drag, then let go to set it. The bar spans the range NKT CONTROL "
+                f"offers at {self._range_text()}: the most the SuperK can give, down to {POWER_RANGE_DB:g} dB below it. Type an exact value in the box above.")
         self._slider_dragging = False
         self._p_range_max = None
 
@@ -384,6 +392,10 @@ class SuperKPanel:
         if p <= 0:
             self._say("The power must be larger than 0 mW (the SuperK ignores 0).", True)
             return
+        if st.est_max_mw is not None and p < min_power_mw(st.est_max_mw) * 0.999:
+            self._say(f"{p:g} mW is below the {min_power_mw(st.est_max_mw):.3g} mW minimum at this setting "
+                      f"({POWER_RANGE_DB:g} dB below the {st.est_max_mw:.3g} mW maximum).", True)
+            return
         if st.est_max_mw is not None and p > st.est_max_mw * 1.001:
             self._say(f"{p:g} mW is larger than the {st.est_max_mw:.3g} mW the SuperK can give at this setting.", True)
             return
@@ -411,26 +423,28 @@ class SuperKPanel:
         self._slider_dragging = False
         if self._p_range_max is None or not self._ready():
             return
-        v = max(self.p_var.get(), self._p_range_max / 1000.0)  # the SuperK ignores 0
+        v = max(self.p_var.get(), min_power_mw(self._p_range_max))
         self.p_entry.delete(0, "end")
         self.p_entry.insert(0, f"{v:.3g}")
         self.set_power()
 
     def _update_power_bar(self, st, ready):
-        """Range 0..est max at this λ/Δλ; the slider sits at the setpoint unless being dragged."""
+        """Range min..est max at this λ/Δλ (16 dB, like CONTROL); the slider sits at the setpoint unless dragged."""
         mx = st.est_max_mw if st is not None else None
         if mx is None or mx <= 0:
             self._p_range_max = None
             self.p_scale.state(["disabled"])
             self.prange_lbl.config(text="")
+            self.pmin_lbl.config(text="")
             return
         if self._p_range_max is None or abs(mx - self._p_range_max) > 1e-9:
             self._p_range_max = mx
-            self.p_scale.configure(to=mx)
+            self.p_scale.configure(from_=min_power_mw(mx), to=mx)
         self.prange_lbl.config(text=f"{mx:.3g} mW")
+        self.pmin_lbl.config(text=f"{min_power_mw(mx):.3g}")
         self.p_scale.state(["!disabled"] if ready else ["disabled"])
         if not self._slider_dragging and st.power_setpoint_mw is not None:
-            self.p_var.set(min(st.power_setpoint_mw, mx))
+            self.p_var.set(max(min(st.power_setpoint_mw, mx), min_power_mw(mx)))
 
     def parse_rate(self, text):
         """A pulse picker ratio from '39 MHz (25.64 ns)', '39', '500 kHz' or '÷2'."""
@@ -562,7 +576,7 @@ class SuperKPanel:
                 info += " · sweep"
             self.info_read.config(text=info)
             self.pmax_lbl.config(text=(f"set {st.power_setpoint_mw:.4g}" if st.power_setpoint_mw is not None else "")
-                                 + (f" · max {st.est_max_mw:.3g}" if st.est_max_mw is not None else ""))
+                                 + (f" · {min_power_mw(st.est_max_mw):.3g}-{st.est_max_mw:.3g}" if st.est_max_mw is not None else ""))
             self._update_power_bar(st, ready and not link.paused)
             if not self._filled:  # the first reading fills the boxes
                 self._filled = True
