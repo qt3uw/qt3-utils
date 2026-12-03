@@ -33,7 +33,8 @@ import time
 logger = logging.getLogger(__name__)
 
 PORT = 50557
-ASK_TIMEOUT_S = 1.0
+ASK_TIMEOUT_S = 2.0
+CONTROL_CHECK_S = 3
 MAX_LINE = 4096
 
 
@@ -41,10 +42,55 @@ CONTROL_EXE = "CONTROL.exe"  # NKT CONTROL: C:\Program Files (x86)\NKT Photonics
 CONTROL_TITLE = "CONTROL - Version"  # its main window title starts with this
 
 
+def _control_running_toolhelp():
+    """Process list through the Windows API (milliseconds). None if it fails."""
+    import ctypes
+    from ctypes import wintypes
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == wintypes.HANDLE(-1).value:
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        target = CONTROL_EXE.lower()
+        while ok:
+            if entry.szExeFile.lower() == target:
+                return True
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        return False
+    finally:
+        k32.CloseHandle(snap)
+
+
 def control_running():
-    """True if NKT CONTROL is running on this PC (Windows tasklist; False elsewhere)."""
+    """True if NKT CONTROL is running on this PC (False off Windows).
+
+    Uses the Windows process list directly; tasklist (which took ~4 s on the
+    TQLM) is only the fallback.
+    """
     if not sys.platform.startswith("win"):
         return False
+    try:
+        found = _control_running_toolhelp()
+        if found is not None:
+            return found
+    except Exception as e:
+        logger.info("process list failed, using tasklist: %r", e)
     import subprocess
     try:
         out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {CONTROL_EXE}", "/NH", "/FO", "CSV"],
@@ -123,6 +169,7 @@ class PeerListener:
         self._sock = None
         self._stop = False
         self._thread = None
+        self._control = False  # NKT CONTROL running here, refreshed in the background
 
     def start(self):
         try:
@@ -140,7 +187,20 @@ class PeerListener:
         self._sock = s
         self._thread = threading.Thread(target=self._loop, name="superk-peer", daemon=True)
         self._thread.start()
+        threading.Thread(target=self._watch_control, name="superk-peer-control", daemon=True).start()
         return True
+
+    def _watch_control(self):
+        # Checked here, not per request, so a reply never waits on the process list.
+        while not self._stop:
+            try:
+                self._control = control_running()
+            except Exception:
+                pass
+            for _ in range(CONTROL_CHECK_S * 2):
+                if self._stop:
+                    return
+                time.sleep(0.5)
 
     def stop(self):
         self._stop = True
@@ -191,7 +251,7 @@ class PeerListener:
             msg, op = {}, None
         if op == "status":
             reply = dict(self.status_fn())
-            reply["control_running"] = control_running()
+            reply["control_running"] = self._control
             reply["ok"] = True
         elif op == "release":
             self.requests.put({"from": str(msg.get("from", addr[0])), "ip": addr[0], "time": time.time()})
