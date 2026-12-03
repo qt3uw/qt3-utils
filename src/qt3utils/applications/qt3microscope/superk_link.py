@@ -388,7 +388,8 @@ class SuperKLink:
             if not ok:
                 self._say(f"Kept the SuperK for the sweep ({who} asked for it).")
                 return
-        self.disconnect(remember=False)
+        # Remembered as disconnected, so the next launch here does not reconnect.
+        self.disconnect()
         self._say(f"The {who} QT3 Microscope took the SuperK at {time.strftime('%H:%M')}. "
                   "Emission was left as it was.", "warning")
 
