@@ -2,9 +2,9 @@
 SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on both setups.
 
 - Header button (the light at the sample, Kendall 2026-12-02):
-    OFF (gray, emission off): asks first, naming this microscope (the fiber
-      moves between the VQLM and the TQLM), then closes the shutter, turns
-      emission on, waits for it to settle and opens the shutter -> ON.
+    OFF (gray, emission off): closes the shutter, turns emission on, waits for
+      it to settle and opens the shutter -> ON. (It assumes the fiber is on
+      this microscope.)
     ON (green, shutter open): closes the shutter -> CLOSED.
     CLOSED (yellow, emission on, shutter closed): opens the shutter -> ON.
   "Laser off" in the body turns emission off.
@@ -13,8 +13,10 @@ SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on bot
   give at this λ/Δλ) and rep rate
   (seed rate / pulse picker ratio, with its period); each with Set and read
   back. A "check interlock" warning, and the watchdog time.
-- ⚙ (shown by itself while not connected): Connect / Disconnect, and Request
-  control while the other microscope holds the SuperK.
+- ⚙ (shown by itself while not connected): Connect / Disconnect. Connect says why
+  it can't connect: NKT CONTROL on this PC (the button becomes Show CONTROL), the
+  other microscope's QT3 Microscope or NKT CONTROL (a slide-to-take-control bar
+  appears), or the SuperK not answering (is it on?).
 
 The link is the window's one SuperK link (superk_link.py), shared with the
 power panel and its calibration sweep. Disconnecting and closing the window
@@ -23,7 +25,7 @@ leave emission and the shutter as they are.
 
 import logging
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import ttk
 
 from qt3utils.applications.qt3microscope.superk_link import get_link
 from qt3utils.applications.qt3microscope.theme import C
@@ -88,11 +90,13 @@ class SuperKPanel:
         self.conn_dot.pack(side="left")
         self._dot = self.conn_dot.create_oval(2, 2, 12, 12, fill=GRAY, outline="")
         self.conn_var = tk.StringVar(value="Not connected")
-        ttk.Label(conn, textvariable=self.conn_var).pack(side="left", padx=(6, 10))
         self.disconnect_btn = ttk.Button(conn, text="Disconnect", command=self.link.disconnect)
         self.disconnect_btn.pack(side="right")
         self.connect_btn = ttk.Button(conn, text="Connect", command=self._connect)
         self.connect_btn.pack(side="right", padx=(0, 4))
+        wrap = int(150 * max(1.0, body.winfo_fpixels("1i") / 96.0))
+        ttk.Label(conn, textvariable=self.conn_var, wraplength=wrap, justify="left").pack(
+            side="left", padx=(6, 6), fill="x", expand=True)
         peer = self.link.peer_name if self.link.peer else ""
         ToolTip(self.connect_btn, "Connects to the SuperK over Ethernet. "
                 + (f"First asks the {peer} QT3 Microscope whether it holds the SuperK. " if peer else "")
@@ -100,8 +104,16 @@ class SuperKPanel:
                 "The power panel and its calibration sweep use this same connection.")
         ToolTip(self.disconnect_btn, "Lets go of the SuperK so the other microscope or NKT CONTROL can "
                 "connect. Emission and the shutter are left as they are.")
-        self.peer_lbl = tk.Label(gear, text="", fg=C.muted, anchor="w", justify="left")
+        wrap2 = int(330 * max(1.0, body.winfo_fpixels("1i") / 96.0))
+        self.peer_lbl = tk.Label(gear, text="", fg=C.muted, anchor="w", justify="left", wraplength=wrap2)
         self.peer_lbl.pack(fill="x", pady=(4, 0))
+        # Taking the SuperK from the other microscope: slide to unlock (Kendall 2026-12-03).
+        self.take_frame = ttk.Frame(gear)
+        self.take_lbl = tk.Label(self.take_frame, text="", fg=C.muted, anchor="w", justify="left", wraplength=wrap2)
+        self.take_lbl.pack(fill="x")
+        self.slider = SlideToConfirm(self.take_frame, "slide to take control", self.link.take_over,
+                                     scale=max(1.0, body.winfo_fpixels("1i") / 96.0))
+        self.slider.pack(anchor="w", pady=(2, 0))
 
         rb = ttk.Frame(body)
         rb.pack(fill="x", pady=(0, 2))
@@ -219,8 +231,8 @@ class SuperKPanel:
 
     # -- actions -------------------------------------------------------------
     def _connect(self):
-        if self.link.status == "held":
-            self.link.request_control()
+        if self.link.status == "blocked" and self.link.blocker == "control_here":
+            self.link.show_control()
         else:
             self.link.connect()
 
@@ -263,13 +275,6 @@ class SuperKPanel:
 
     def turn_on(self):
         """OFF -> ON: close the shutter, emission on, let it settle, open the shutter."""
-        where = f"the {self.setup}" if self.setup else "this microscope"
-        if not messagebox.askyesno(
-                "SuperK on",
-                f"Turn the SuperK on?\n\nThe SuperK fiber must be connected to {where}.\n\n"
-                "Emission comes on with the shutter closed; the shutter opens once it has settled.",
-                parent=self.section.winfo_toplevel()):
-            return
         st = self.link.state
         if st.interlock_ok is False:
             self._say("The interlock is not OK: check the interlock (doors, key, interlock plug).", True)
@@ -448,19 +453,33 @@ class SuperKPanel:
             self._auto_gear = False
             self.section.show_settings(False)
         waiting = status in ("checking", "connecting", "requesting")
-        self.connect_btn.configure(text="Request control" if status == "held" else "Connect",
-                                   state="disabled" if (link.connected or waiting) else "normal")
+        show_ctl = status == "blocked" and link.blocker == "control_here"
+        self.connect_btn.configure(text="Show CONTROL" if show_ctl else "Connect",
+                                   state="disabled" if (link.connected or waiting or status == "held") else "normal")
+        take = status == "held" or (status == "blocked" and link.blocker == "control_peer")
+        if take:
+            who = f"the {link.peer_name}"
+            self.take_lbl.config(text=f"Slide all the way to take the SuperK from {who}." if status == "held" else
+                                 f"Slide all the way to try to take the SuperK from NKT CONTROL on {who}.")
+            if not self.take_frame.winfo_ismapped():
+                self.take_frame.pack(fill="x", pady=(6, 0))
+        else:
+            self.take_frame.pack_forget()
+        self.slider.set_enabled(take)
         self.disconnect_btn.configure(text="Cancel" if status in ("checking", "requesting") else "Disconnect",
                                       state="normal" if (link.connected or waiting or status == "error") else "disabled")
-        dot = {"connected": GREEN, "error": RED, "held": ORANGE}.get(status, GRAY)
+        dot = {"connected": GREEN, "error": RED, "held": ORANGE, "blocked": ORANGE}.get(status, GRAY)
         self.conn_dot.itemconfigure(self._dot, fill=dot)
         self.conn_var.set({
             "connected": "Connected",
             "checking": f"Asking {link.peer_name}...",
             "connecting": "Connecting...",
             "requesting": f"Waiting for {link.peer_name} to let go...",
-            "held": f"In use by {link.held_by}",
-            "error": "Could not connect",
+            "held": f"The {link.held_by} QT3 Microscope has the SuperK",
+            "blocked": {"control_here": "NKT CONTROL on this PC has the SuperK",
+                        "control_peer": f"NKT CONTROL on the {link.peer_name} has the SuperK",
+                        "off": "The SuperK isn't answering: is it turned on?"}.get(link.blocker, "Could not connect"),
+            "error": "Lost the SuperK link",
         }.get(status, "Not connected"))
         if link.peer:
             if link.listener is not None and link.listener.error:
@@ -524,12 +543,12 @@ class SuperKPanel:
             self._update_power_bar(None, False)
             self.warn_lbl.config(text="")
             self.wd_lbl.config(text="")
-            text = {"held": f"in use by {link.held_by}", "error": "not connected"}.get(status, "")
+            text = {"held": f"in use by {link.held_by}", "error": "link lost",
+                    "blocked": {"control_here": "CONTROL has it", "control_peer": f"CONTROL on {link.peer_name}",
+                                "off": "not answering"}.get(link.blocker, "not connected")}.get(status, "")
             text = text or self.conn_var.get().lower()
             self.section.set_summary(text)
-            self.set_status(text, ORANGE if status == "error" else GRAY)
-            if status == "error" and link.error:
-                self._say(f"Could not connect: {link.error}", True)
+            self.set_status(text, ORANGE if status in ("error", "blocked", "held") else GRAY)
 
     @staticmethod
     def _light(st):
@@ -551,3 +570,68 @@ class SuperKPanel:
     def _paint_em(self, text, color, state):
         fg = "black" if color == YELLOW else "white"
         self.em_btn.configure(text=text, bg=color, activebackground=color, fg=fg, activeforeground=fg, state=state)
+
+
+class SlideToConfirm(tk.Canvas):
+    """Slide to unlock: drag the handle all the way right to run on_confirm; it snaps back otherwise."""
+
+    def __init__(self, parent, text, on_confirm, width=300, height=30, scale=1.0):
+        w, h = int(width * scale), int(height * scale)
+        super().__init__(parent, width=w, height=h, highlightthickness=0, bg=C.bg)
+        self.w, self.h, self.text, self.on_confirm = w, h, text, on_confirm
+        self.hw = int(h * 1.1)  # handle width
+        self.x = 0
+        self.enabled = True
+        self._drag_from = None
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._move)
+        self.bind("<ButtonRelease-1>", self._release)
+        self._draw()
+
+    def set_enabled(self, on):
+        if bool(on) != self.enabled:
+            self.enabled = bool(on)
+            self.x = 0
+            self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w, h, x = self.w, self.h, self.x
+        self.create_rectangle(1, 1, w - 1, h - 1, fill="#f1f1f1", outline="#bbbbbb")
+        if x > 0:
+            self.create_rectangle(2, 2, x + self.hw, h - 2, fill="#ffd9a0", outline="")
+        self.create_text((w + self.hw) / 2, h / 2, text=self.text, fill="#666666")
+        color = ORANGE if self.enabled else GRAY
+        self.create_rectangle(x + 2, 3, x + self.hw, h - 3, fill=color, outline="")
+        self.create_text(x + 2 + (self.hw - 2) / 2, h / 2, text="»", fill="white",
+                         font=("TkDefaultFont", 13, "bold"))
+
+    def _press(self, e):
+        if self.enabled and self.x <= e.x <= self.x + self.hw:
+            self._drag_from = e.x - self.x
+            self.configure(cursor="hand2")
+
+    def _move(self, e):
+        if self._drag_from is None:
+            return
+        self.x = max(0, min(self.w - self.hw - 2, e.x - self._drag_from))
+        self._draw()
+
+    def _release(self, _e):
+        if self._drag_from is None:
+            return
+        self._drag_from = None
+        self.configure(cursor="")
+        done = self.x >= self.w - self.hw - 6
+        self._snap_back()
+        if done:
+            self.on_confirm()
+
+    def _snap_back(self):
+        if self.x <= 0:
+            self.x = 0
+            self._draw()
+            return
+        self.x = max(0, self.x - max(8, self.w // 15))
+        self._draw()
+        self.after(15, self._snap_back)

@@ -56,7 +56,9 @@ class SuperKLink:
 
     status: "not connected", "checking" (asking the other PC), "connecting",
     "connected", "held" (the other microscope holds it; held_by names it),
-    "requesting" (asked the other PC to let go), or "error".
+    "requesting" (asked the other PC to let go), "blocked" (the laser refused or did
+    not answer; blocker says why: control_here, control_peer or off), or "error"
+    (the link was lost while connected).
 
     While connected it is read every couple of seconds; ``state`` is the last
     qt3power SuperKFilterState (center_nm, bandwidth_nm, power, emission...).
@@ -80,6 +82,8 @@ class SuperKLink:
         self.held_by = ""
         self.paused = False  # the sweep pauses polling while it drives the filter
         self.peer_reachable = None  # None: not asked yet
+        self.peer_control = False  # NKT CONTROL open on the other PC (as it last said)
+        self.blocker = ""  # with status "blocked": control_here, control_peer or off
         self._listeners = []
         self._polling = False
         self._closed = False
@@ -136,13 +140,16 @@ class SuperKLink:
             except Exception as e:
                 logger.warning("SuperK %s failed: %r", what, e)
                 self.error = str(e)
-                if what in ("connect", "read"):
+                if what == "connect":
+                    self.control.close()
+                elif what == "read":
                     self.status = "error"
                     self.control.close()
                     self._notify()
+                    self._say(f"Lost the SuperK link: {e}", "warning")
                 if on_error is not None:
                     on_error(e)
-                elif what not in ("connect", "read"):
+                elif what != "read":
                     self._notify()
                 return
             on_ok(result)
@@ -186,6 +193,7 @@ class SuperKLink:
         """Ask the other PC first; connect only if it does not hold the SuperK."""
         if self._closed or self.status in ("connected", "connecting", "checking", "requesting"):
             return
+        self.blocker = ""
         if not self.peer:
             self._open()
             return
@@ -195,6 +203,7 @@ class SuperKLink:
         def got(reply):
             if self.status != "checking":
                 return  # disconnected meanwhile
+            self.peer_control = bool(reply and reply.get("control_running"))
             if reply and reply.get("holds"):
                 self._set_held()
             else:
@@ -205,7 +214,7 @@ class SuperKLink:
         self.status, self.held_by = "held", self.peer_name
         self.error = ""
         self._notify()
-        self._say(f"The SuperK is in use by the {self.held_by} QT3 Microscope. Use Request control to take it.")
+        self._say(f"The {self.held_by} QT3 Microscope has the SuperK. Slide to take control.", "warning")
         self._widget.after(HELD_RECHECK_MS, self._recheck_held)
 
     def _recheck_held(self):
@@ -238,7 +247,62 @@ class SuperKLink:
             if not self._polling:
                 self._polling = True
                 self._widget.after(SUPERK_POLL_MS, self._poll)
-        self.run(self.control.open(), ok, "connect")
+        self.run(self.control.open(), ok, "connect", self._open_failed)
+
+    def _open_failed(self, error):
+        """The laser refused or did not answer: find out why (CONTROL here, CONTROL there, or off)."""
+        if self.status != "connecting":
+            return
+        from qt3utils.applications.qt3microscope import superk_peer
+        box = {}
+
+        def work():
+            box["here"] = superk_peer.control_running()
+
+        t = threading.Thread(target=work, name="superk-control-check", daemon=True)
+        t.start()
+
+        def check():
+            if t.is_alive():
+                self._widget.after(50, check)
+                return
+            if self.status != "connecting":
+                return
+            if box.get("here"):
+                self._set_blocked("control_here",
+                                  "NKT CONTROL on this PC holds the SuperK. Click Show CONTROL, close its "
+                                  "Ethernet connection (or CONTROL), then Connect again.")
+            elif self.peer_control:
+                self._set_blocked("control_peer",
+                                  f"NKT CONTROL on the {self.peer_name} holds the SuperK (or it is off). "
+                                  f"Close CONTROL there, or slide to try to take it.")
+            else:
+                self._set_blocked("off",
+                                  "The SuperK isn't answering. Is it turned on (power switch and key)? "
+                                  f"({error})")
+        self._widget.after(50, check)
+
+    def _set_blocked(self, blocker, text):
+        self.status, self.blocker, self.error = "blocked", blocker, text
+        self._notify()
+        self._say(text, "warning")
+
+    def take_over(self):
+        """The slide-to-take-control: from the other QT3 Microscope (it lets go), or try past CONTROL there."""
+        if self.status == "held":
+            self.request_control()
+        elif self.status == "blocked":
+            self._open()
+
+    def show_control(self):
+        """Bring CONTROL to the front; Connect then tries again (after CONTROL lets go)."""
+        from qt3utils.applications.qt3microscope import superk_peer
+        if superk_peer.show_control():
+            self._say("Close CONTROL's Ethernet connection (or CONTROL), then press Connect.")
+        else:
+            self._say("Could not find NKT CONTROL's window on this PC. If it is closed, press Connect.")
+        self.status, self.blocker = "not connected", ""
+        self._notify()
 
     def request_control(self):
         """Ask the other PC to let go of the SuperK, then connect once it has."""
@@ -284,6 +348,7 @@ class SuperKLink:
         self.status = "not connected"
         self.state = None
         self.held_by = ""
+        self.blocker = ""
         if remember:
             _save_superk_connected(False)
         if was in ("connected", "connecting", "error"):
@@ -324,7 +389,8 @@ class SuperKLink:
                 self._say(f"Kept the SuperK for the sweep ({who} asked for it).")
                 return
         self.disconnect(remember=False)
-        self._say(f"Let go of the SuperK: the {who} QT3 Microscope asked for it. Emission was left as it was.")
+        self._say(f"The {who} QT3 Microscope took the SuperK at {time.strftime('%H:%M')}. "
+                  "Emission was left as it was.", "warning")
 
     # -- writes (SuperK section) -------------------------------------------------
     def _write(self, future, what, on_ok=None, on_error=None):

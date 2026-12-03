@@ -8,7 +8,8 @@ for the laser, each one runs a tiny listener on the lab network (TCP port
 holds the SuperK, and it can ask the other one to let go ("Request control").
 
 Messages are one line of JSON each way:
-    {"op": "status"}                    -> {"ok": true, "setup": "TQLM", "holds": true, "busy": false, ...}
+    {"op": "status"}                    -> {"ok": true, "setup": "TQLM", "holds": true, "busy": false,
+                                            "control_running": false (NKT CONTROL open on that PC), ...}
     {"op": "release", "from": "VQLM"}   -> {"ok": true, "accepted": true}   (released soon after)
 
 Windows lets the other PC in only with a firewall rule (admin PowerShell, once):
@@ -34,6 +35,55 @@ logger = logging.getLogger(__name__)
 PORT = 50557
 ASK_TIMEOUT_S = 1.0
 MAX_LINE = 4096
+
+
+CONTROL_EXE = "CONTROL.exe"  # NKT CONTROL: C:\Program Files (x86)\NKT Photonics\CONTROL\CONTROL.exe
+CONTROL_TITLE = "CONTROL - Version"  # its main window title starts with this
+
+
+def control_running():
+    """True if NKT CONTROL is running on this PC (Windows tasklist; False elsewhere)."""
+    if not sys.platform.startswith("win"):
+        return False
+    import subprocess
+    try:
+        out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {CONTROL_EXE}", "/NH", "/FO", "CSV"],
+                             capture_output=True, text=True, timeout=5,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except Exception as e:
+        logger.info("tasklist failed: %r", e)
+        return False
+    return CONTROL_EXE.lower() in out.lower()
+
+
+def show_control():
+    """Bring NKT CONTROL's window to the front. True if a window was found."""
+    if not sys.platform.startswith("win"):
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n and user32.IsWindowVisible(hwnd):
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(hwnd, buf, n + 1)
+            if buf.value.startswith(CONTROL_TITLE):
+                found.append(hwnd)
+                return False
+        return True
+
+    user32.EnumWindows(each, 0)
+    if not found:
+        return False
+    hwnd = found[0]
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    return True
 
 
 def ask(ip, message, port=PORT, timeout=ASK_TIMEOUT_S):
@@ -141,6 +191,7 @@ class PeerListener:
             msg, op = {}, None
         if op == "status":
             reply = dict(self.status_fn())
+            reply["control_running"] = control_running()
             reply["ok"] = True
         elif op == "release":
             self.requests.put({"from": str(msg.get("from", addr[0])), "ip": addr[0], "time": time.time()})

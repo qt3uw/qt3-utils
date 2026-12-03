@@ -669,8 +669,6 @@ class CalibratedPowerPanel:
     def _toggle_superk(self):
         if self.superk.status in ("connected", "connecting", "checking", "requesting"):
             self.superk.disconnect()
-        elif self.superk.status == "held":
-            self.superk.request_control()
         else:
             self.superk.connect()
 
@@ -700,8 +698,14 @@ class CalibratedPowerPanel:
                                    .get(sk.status, "connecting..."), fg=C.muted)
             self.superk_btn.config(text="Cancel" if sk.status != "connecting" else "Disconnect")
         elif sk.status == "held":
-            self.superk_lbl.config(text=f"in use by {sk.held_by}", fg=C.muted)
-            self.superk_btn.config(text="Request")
+            self.superk_lbl.config(text=f"in use by {sk.held_by} (take it in the SuperK section)", fg=C.muted)
+            self.superk_btn.config(text="Connect")
+        elif sk.status == "blocked":
+            self.superk_lbl.config(text={"control_here": "NKT CONTROL on this PC has it",
+                                         "control_peer": f"NKT CONTROL on the {sk.peer_name} has it",
+                                         "off": "not answering: is it on?"}.get(sk.blocker, sk.error),
+                                   fg=C.red)
+            self.superk_btn.config(text="Connect")
         elif sk.status == "error":
             self.superk_lbl.config(text=f"error: {sk.error}", fg=C.red)
             self.superk_btn.config(text="Connect")
@@ -795,10 +799,10 @@ class CalibratedPowerPanel:
             lw.configure(state="normal")
         if sk.status in ("connecting", "checking", "requesting"):
             text, tip = "Connecting to the SuperK...", ""
-        elif sk.status == "held":
-            text = f"SuperK in use by {sk.held_by}: type λ here"
+        elif sk.status in ("held", "blocked"):
+            text = f"SuperK in use by {sk.held_by or 'another program'}: type λ here"
             tip = (f"The {sk.held_by} QT3 Microscope holds the SuperK. Type its wavelength here and its linewidth "
-                   "under ⚙, or take the SuperK with Request control in the SuperK section.")
+                   "under ⚙, or take the SuperK in the SuperK section.")
         elif sk.status == "error":
             text = "SuperK not read: type λ here, Δλ under ⚙"
             tip = ("Can't read the SuperK (is NKT CONTROL connected to it?). Type the SuperK wavelength here and "
