@@ -50,7 +50,15 @@ POWER_RANGE_DB = 16.0
 def min_power_mw(max_mw):
     return max_mw * 10 ** (-POWER_RANGE_DB / 10)  # after emission comes on, before the shutter opens
 # Pulse picker ratios offered in the rep rate list (any rate can be typed).
-RATIOS = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 26, 32, 39, 52, 64, 78, 104, 128, 156, 208, 260, 312, 390, 520)
+# The pulse picker (VRR) dividers the CHROMATUNE allows (Product Guide, Table 3 "Frequency
+# versus VRR factor"; CONTROL snaps to these). Others are refused.
+RATIOS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 25, 27, 29, 32, 34, 37, 40, 64, 128, 256, 512)
+
+
+def min_bandwidth_nm(center_nm):
+    """Narrowest line the laser actually emits: 5 nm at 400 nm rising about linearly to 10 nm at
+    1000 nm (Product Guide). Narrower settings are accepted but emit about this width."""
+    return 5.0 + 5.0 * min(max((center_nm - 400.0) / 600.0, 0.0), 1.0)
 
 
 def _seed_mhz():
@@ -91,7 +99,7 @@ class SuperKPanel:
                        float(self.cfg.pop("center_max_nm", CENTER_MAX_NM)),
                        float(self.cfg.pop("bw_min_nm", BW_MIN_NM)),
                        float(self.cfg.pop("bw_max_nm", BW_MAX_NM)))
-        self.max_ratio = int(self.cfg.pop("max_picker_ratio", 520))
+        self.max_ratio = int(self.cfg.pop("max_picker_ratio", 512))
         self.seed = _seed_mhz()
         self.link = get_link(hub, section.body, self.cfg, setup=self.setup)
         self._busy = ""  # what is running ("" = nothing)
@@ -179,7 +187,10 @@ class SuperKPanel:
         self.bw_entry.pack(side="left", padx=(4, 2))
         ttk.Label(f0, text="nm").pack(side="left")
         ToolTip(self.wl_entry, lambda: f"Center wavelength: {self.limits[0]:g} to {self.limits[1]:g} nm.")
-        ToolTip(self.bw_entry, lambda: f"Linewidth (filter bandwidth): {self.limits[2]:g} to {self.limits[3]:g} nm.")
+        ToolTip(self.bw_entry, lambda: f"Linewidth (filter bandwidth): {self.limits[2]:g} to {self.limits[3]:g} nm. "
+                "The narrowest line the laser actually emits grows from 5 nm at 400 nm to about 10 nm at 1000 nm"
+                + (f" (about {min_bandwidth_nm(self.link.state.center_nm):.1f} nm at {self.link.state.center_nm:g} nm)"
+                   if self.link.state is not None else "") + ".")
         self.set_btn = ttk.Button(grid, text="Set", width=4, command=self.set_filter)
         self.set_btn.grid(row=0, column=5, sticky="e", padx=(4, 0))
         lo, hi, blo, bhi = self.limits
@@ -476,22 +487,25 @@ class SuperKPanel:
             self.p_var.set(max(min(st.power_setpoint_mw, mx), min_power_mw(mx)))
 
     def parse_rate(self, text):
-        """A pulse picker ratio from '39 MHz (25.64 ns)', '39', '500 kHz' or '÷2'."""
+        """An allowed pulse picker ratio from '39 MHz (25.64 ns)', '39', '500 kHz' or '÷2' (nearest allowed)."""
         t = text.strip().lower().replace(",", "")
         if not t:
             raise ValueError("empty")
         if t.startswith("÷") or t.startswith("/"):
-            ratio = int(float(t[1:].split()[0]))
+            ratio = float(t[1:].split()[0])
         else:
             num = float(t.split()[0].replace("mhz", "").replace("khz", ""))
             unit = "khz" if "khz" in t.split("(")[0] else "mhz"
             mhz = num / 1e3 if unit == "khz" else num
             if mhz <= 0:
                 raise ValueError("rate must be > 0")
-            ratio = max(1, int(round(self.seed / mhz)))
-        if not 1 <= ratio <= self.max_ratio:
-            raise ValueError(f"ratio {ratio} outside 1-{self.max_ratio}")
-        return ratio
+            ratio = self.seed / mhz
+        allowed = [r for r in RATIOS if r <= self.max_ratio]
+        if not allowed[0] / 1.5 <= ratio <= allowed[-1] * 1.5:
+            raise ValueError(f"ratio {ratio:g} outside 1-{self.max_ratio}")
+        # The nearest divider the laser allows (closest rate on a log scale).
+        import math
+        return min(allowed, key=lambda r: abs(math.log(r / ratio)))
 
     def set_rate(self):
         if not self._ready():
