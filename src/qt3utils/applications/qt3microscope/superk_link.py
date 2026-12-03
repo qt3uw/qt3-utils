@@ -31,7 +31,8 @@ SUPERK_POLL_MS = 2000
 SUPERK_STATE_KEY = "qt3microscope_superk_connected"
 PEER_TICK_MS = 300
 HELD_RECHECK_MS = 5000
-REQUEST_WAIT_S = 15.0
+REQUEST_WAIT_S = 15
+RETRY_MS = 3000  # a failed Connect tries once more after this (the 2nd try often works).0
 
 
 def _save_superk_connected(on):
@@ -84,6 +85,8 @@ class SuperKLink:
         self.peer_reachable = None  # None: not asked yet
         self.peer_control = False  # NKT CONTROL open on the other PC (as it last said)
         self.blocker = ""  # with status "blocked": control_here, control_peer or off
+        self.retrying = False  # waiting to try a failed Connect once more
+        self._retried = False
         self._listeners = []
         self._polling = False
         self._closed = False
@@ -194,6 +197,8 @@ class SuperKLink:
         if self._closed or self.status in ("connected", "connecting", "checking", "requesting"):
             return
         self.blocker = ""
+        self._retried = False
+        self.retrying = False
         if not self.peer:
             self._open()
             return
@@ -276,7 +281,21 @@ class SuperKLink:
                 self._set_blocked("control_peer",
                                   f"NKT CONTROL on the {self.peer_name} holds the SuperK (or it is off). "
                                   f"Close CONTROL there, or slide to try to take it.")
+            elif not getattr(self, "_retried", True):
+                # Right after CONTROL lets go the first try often fails and the second works
+                # (TQLM 2026-12-03): try once more before saying it is off.
+                self._retried = True
+                self.retrying = True
+                logger.info("SuperK: no answer (%s); trying once more in %g s", error, RETRY_MS / 1000)
+                self._notify()
+
+                def again():
+                    if self.status == "connecting" and not self._closed:
+                        self.retrying = False
+                        self._open()
+                self._widget.after(RETRY_MS, again)
             else:
+                self.retrying = False
                 self._set_blocked("off",
                                   "The SuperK isn't answering. Is it turned on (power switch and key)? "
                                   f"({error})")
@@ -286,6 +305,15 @@ class SuperKLink:
         self.status, self.blocker, self.error = "blocked", blocker, text
         self._notify()
         self._say(text, "warning")
+
+    def dismiss(self):
+        """The × next to a connection message: forget a failed Connect or a lost link
+        (back to "not connected"); nothing is sent to the laser or the other PC."""
+        if self.status == "error":
+            self.disconnect(remember=False)
+        elif self.status == "blocked":
+            self.status, self.blocker, self.error = "not connected", "", ""
+            self._notify()
 
     def take_over(self):
         """The slide-to-take-control: from the other QT3 Microscope (it lets go), or try past CONTROL there."""

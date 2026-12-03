@@ -2,6 +2,9 @@
 SuperK panel: the NKT SuperK CHROMATUNE (formerly the qt3chromatune app), on both setups.
 
 - Header button (the light at the sample, Kendall 2026-12-02):
+    Connect (blue, not connected): unfolds the section and connects; it turns
+      into the light button only once connected. QT3 Microscope opens with the
+      section folded when the SuperK was not connected last time.
     OFF (gray, emission off): closes the shutter, turns emission on, waits for
       it to settle and opens the shutter -> ON. (It assumes the fiber is on
       this microscope.)
@@ -27,7 +30,7 @@ import logging
 import tkinter as tk
 from tkinter import ttk
 
-from qt3utils.applications.qt3microscope.superk_link import get_link
+from qt3utils.applications.qt3microscope.superk_link import get_link, was_connected
 from qt3utils.applications.qt3microscope.theme import C
 from qt3utils.applications.qt3microscope.widgets import GRAY, GREEN, ORANGE, RED, StatusLine, ToolTip
 
@@ -37,6 +40,7 @@ logger = logging.getLogger(__name__)
 CENTER_MIN_NM, CENTER_MAX_NM = 400.0, 1000.0
 BW_MIN_NM, BW_MAX_NM = 5.0, 50.0
 YELLOW = "#e6c200"
+BLUE = "#1864ab"  # header Connect button (not connected)
 SETTLE_MS = 2000  # after emission comes on, before the shutter opens
 # Pulse picker ratios offered in the rep rate list (any rate can be typed).
 RATIOS = (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 26, 32, 39, 52, 64, 78, 104, 128, 156, 208, 260, 312, 390, 520)
@@ -77,7 +81,12 @@ class SuperKPanel:
         self._auto_gear = False
         self._filled = False
         self._warned_interlock = False
+        self._peer_note_hidden = None  # the peer note the × hid (shown again when it changes)
         self._build(section.body)
+        # Opening with the SuperK disconnected (and not reconnecting): the section starts
+        # folded and its header button says Connect (Kendall 2026-12-03).
+        if not self.link.connected and not was_connected():
+            section.set_open(False)
         self.link.listen(self._changed)
         self._changed()
 
@@ -90,13 +99,21 @@ class SuperKPanel:
         self.conn_dot.pack(side="left")
         self._dot = self.conn_dot.create_oval(2, 2, 12, 12, fill=GRAY, outline="")
         self.conn_var = tk.StringVar(value="Not connected")
-        self.disconnect_btn = ttk.Button(conn, text="Disconnect", command=self.link.disconnect)
-        self.disconnect_btn.pack(side="right")
-        self.connect_btn = ttk.Button(conn, text="Connect", command=self._connect)
-        self.connect_btn.pack(side="right", padx=(0, 4))
-        wrap = int(150 * max(1.0, body.winfo_fpixels("1i") / 96.0))
+        # The status gets its own full-width line (it was cut off next to the buttons on the TQLM).
+        wrap = int(320 * max(1.0, body.winfo_fpixels("1i") / 96.0))
+        self.dismiss_btn = tk.Button(conn, text="×", width=2, padx=0, pady=0, bd=0, relief="flat",
+                                     fg=C.muted, bg=C.bg, activebackground=C.header_active,
+                                     cursor="hand2", command=self.dismiss)
+        ToolTip(self.dismiss_btn, "Dismiss this message. Nothing is sent to the SuperK or the other PC; "
+                "Connect tries again.")
         ttk.Label(conn, textvariable=self.conn_var, wraplength=wrap, justify="left").pack(
             side="left", padx=(6, 6), fill="x", expand=True)
+        btns = ttk.Frame(gear)
+        btns.pack(fill="x", pady=(4, 0))
+        self.disconnect_btn = ttk.Button(btns, text="Disconnect", command=self.link.disconnect)
+        self.disconnect_btn.pack(side="right")
+        self.connect_btn = ttk.Button(btns, text="Connect", command=self._connect)
+        self.connect_btn.pack(side="right", padx=(0, 4))
         peer = self.link.peer_name if self.link.peer else ""
         ToolTip(self.connect_btn, "Connects to the SuperK over Ethernet. "
                 + (f"First asks the {peer} QT3 Microscope whether it holds the SuperK. " if peer else "")
@@ -219,7 +236,8 @@ class SuperKPanel:
                                 disabledforeground="#d0d0d0", font=("TkDefaultFont", 9, "bold"),
                                 command=self.header_click)
         self.em_btn.pack(side="left", padx=(1, 4))
-        ToolTip(self.em_btn, "The SuperK light at the sample.\n"
+        ToolTip(self.em_btn, lambda: "Connects to the SuperK (unfolds this section)." if not self.link.connected
+                else "The SuperK light at the sample.\n"
                 "OFF (gray): emission off. Click to turn on: emission on with the shutter closed, then the "
                 "shutter opens once it has settled.\n"
                 "ON (green): light out. Click to close the shutter.\n"
@@ -235,6 +253,14 @@ class SuperKPanel:
             self.link.show_control()
         else:
             self.link.connect()
+
+    def dismiss(self):
+        """× next to the connection message: clear a failed Connect / lost link and its notes."""
+        self.link.dismiss()
+        if self.link.peer_reachable is False:  # hide "not answering" until it changes
+            self._peer_note_hidden = self.peer_lbl.cget("text")
+        self.section.set_alert(None)
+        self._changed()
 
     def _ready(self):
         return self.link.connected and self.link.state is not None and not self._busy
@@ -259,6 +285,12 @@ class SuperKPanel:
         return err
 
     def header_click(self):
+        if not self.link.connected:
+            if self.link.status in ("checking", "connecting", "requesting"):
+                return
+            self.section.set_open(True)
+            self._connect()
+            return
         if not self._ready():
             return
         st = self.link.state
@@ -448,7 +480,10 @@ class SuperKPanel:
         # Connection controls (behind the ⚙; shown by themselves while not connected).
         if not link.connected and not self.section._settings_shown:
             self._auto_gear = True
+            was_open = self.section.is_open
             self.section.show_settings(True)
+            if not was_open:  # showing the settings must not unfold a folded section
+                self.section.set_open(False)
         elif link.connected and self._auto_gear:
             self._auto_gear = False
             self.section.show_settings(False)
@@ -473,7 +508,7 @@ class SuperKPanel:
         self.conn_var.set({
             "connected": "Connected",
             "checking": f"Asking {link.peer_name}...",
-            "connecting": "Connecting...",
+            "connecting": "No answer yet, trying again..." if link.retrying else "Connecting...",
             "requesting": f"Waiting for {link.peer_name} to let go...",
             "held": f"The {link.held_by} QT3 Microscope has the SuperK",
             "blocked": {"control_here": "NKT CONTROL on this PC has the SuperK",
@@ -491,10 +526,27 @@ class SuperKPanel:
                 self.peer_lbl.config(text=f"{link.peer_name} answers ({link.peer.get('ip')}).", fg=C.muted)
             else:
                 self.peer_lbl.config(text="")
+            if self._peer_note_hidden is not None:
+                if self.peer_lbl.cget("text") == self._peer_note_hidden:
+                    self.peer_lbl.config(text="")
+                else:
+                    self._peer_note_hidden = None
+
+        if status in ("blocked", "error") or (link.peer_reachable is False and not link.connected
+                                               and self.peer_lbl.cget("text")):
+            if not self.dismiss_btn.winfo_ismapped():
+                self.dismiss_btn.pack(side="right")
+        else:
+            self.dismiss_btn.pack_forget()
 
         # Header button: the light at the sample.
         word, color = self._light(st if on else None)
-        if self._busy:
+        if not link.connected:
+            if waiting:
+                self._paint_em("...", BLUE, "disabled")
+            else:
+                self._paint_em("Connect", BLUE, "normal")
+        elif self._busy:
             self._paint_em("...", color, "disabled")
         else:
             self._paint_em(word, color, "normal" if (on and word != "?") else "disabled")
@@ -532,7 +584,8 @@ class SuperKPanel:
             wd = st.watchdog_s
             self.wd_lbl.config(text="Watchdog off" if wd == 0 else (f"Watchdog {wd} s" if wd is not None else ""))
             summary = f"{st.center_nm:g} nm {word}"
-            self.section.set_summary(summary)
+            # The header button already says ON/OFF/CLOSED; the header shows only λ (Kendall 2026-12-03).
+            self.section.set_summary(f"{st.center_nm:g} nm")
             chip_color = ORANGE if st.interlock_ok is False and not st.emission_on else color
             self.set_status(summary if st.interlock_ok is not False or st.emission_on else "check interlock",
                             chip_color)
@@ -546,9 +599,11 @@ class SuperKPanel:
             text = {"held": f"in use by {link.held_by}", "error": "link lost",
                     "blocked": {"control_here": "CONTROL has it", "control_peer": f"CONTROL on {link.peer_name}",
                                 "off": "not answering"}.get(link.blocker, "not connected")}.get(status, "")
-            text = text or self.conn_var.get().lower()
+            if not text and status != "not connected":
+                text = self.conn_var.get().lower()
+            # Plain "not connected" stays off the header: the Connect button says it (Kendall 2026-12-03).
             self.section.set_summary(text)
-            self.set_status(text, ORANGE if status in ("error", "blocked", "held") else GRAY)
+            self.set_status(text or "not connected", ORANGE if status in ("error", "blocked", "held") else GRAY)
 
     @staticmethod
     def _light(st):
