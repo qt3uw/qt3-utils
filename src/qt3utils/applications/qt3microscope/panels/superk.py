@@ -61,6 +61,16 @@ def _seed_mhz():
         return 78.0
 
 
+def pulse_energy_text(avg_mw, rate_mhz):
+    """'35.9 pJ' = average power / rep rate (None if the rate is unknown)."""
+    if avg_mw is None or not rate_mhz:
+        return None
+    j = avg_mw * 1e-3 / (rate_mhz * 1e6)
+    for unit, f in (("µJ", 1e-6), ("nJ", 1e-9), ("pJ", 1e-12), ("fJ", 1e-15)):
+        if j >= f or unit == "fJ":
+            return f"{j / f:.3g} {unit}"
+
+
 def rate_text(ratio, seed=None):
     """'39 MHz (25.64 ns)' for a pulse picker ratio."""
     f = (seed or _seed_mhz()) / ratio
@@ -145,6 +155,11 @@ class SuperKPanel:
         self.wl_read.pack(side="left")
         self.info_read = tk.Label(rb, text="", font=("TkDefaultFont", 11), fg=C.muted)
         self.info_read.pack(side="left", padx=(10, 0), anchor="s", pady=(0, 2))
+        self.out_lbl = tk.Label(body, text="", fg=C.muted, anchor="w")
+        self.out_lbl.pack(fill="x")
+        ToolTip(self.out_lbl, "Average output power (the SuperK's own photodiode after the filter) and energy per "
+                "pulse = average power ÷ rep rate. Peak power would also need the pulse length, which the "
+                "SuperK doesn't report.")
 
         grid = ttk.Frame(body)
         grid.pack(fill="x", pady=(2, 0))
@@ -163,6 +178,8 @@ class SuperKPanel:
         self.bw_entry = ttk.Entry(f0, width=5)
         self.bw_entry.pack(side="left", padx=(4, 2))
         ttk.Label(f0, text="nm").pack(side="left")
+        ToolTip(self.wl_entry, lambda: f"Center wavelength: {self.limits[0]:g} to {self.limits[1]:g} nm.")
+        ToolTip(self.bw_entry, lambda: f"Linewidth (filter bandwidth): {self.limits[2]:g} to {self.limits[3]:g} nm.")
         self.set_btn = ttk.Button(grid, text="Set", width=4, command=self.set_filter)
         self.set_btn.grid(row=0, column=5, sticky="e", padx=(4, 0))
         lo, hi, blo, bhi = self.limits
@@ -200,6 +217,7 @@ class SuperKPanel:
         ToolTip(self.p_scale, lambda: "Output power: drag, then let go to set it. The bar spans the range NKT CONTROL "
                 f"offers at {self._range_text()}: the most the SuperK can give, down to {POWER_RANGE_DB:g} dB below it. Type an exact value in the box above.")
         self._slider_dragging = False
+        self._slider_hold = None  # released value, kept until its Set finishes (no jump back)
         self._p_range_max = None
 
         # Row 2: rep rate.
@@ -302,6 +320,9 @@ class SuperKPanel:
         if not self._ready():
             return
         st = self.link.state
+        if self.link.paused and not (st.emission_on and st.shutter in (1, 2)):
+            self._say("Busy: the calibration sweep is using the SuperK (only closing the shutter and Laser off work).", True)
+            return
         if not st.emission_on:
             self.turn_on()
         elif st.shutter == 0:
@@ -426,7 +447,11 @@ class SuperKPanel:
         v = max(self.p_var.get(), min_power_mw(self._p_range_max))
         self.p_entry.delete(0, "end")
         self.p_entry.insert(0, f"{v:.3g}")
+        self._slider_hold = v
+        self.p_var.set(v)
         self.set_power()
+        if not self._busy:  # refused before sending (out of range): let it go back
+            self._slider_hold = None
 
     def _update_power_bar(self, st, ready):
         """Range min..est max at this λ/Δλ (16 dB, like CONTROL); the slider sits at the setpoint unless dragged."""
@@ -443,6 +468,10 @@ class SuperKPanel:
         self.prange_lbl.config(text=f"{mx:.3g} mW")
         self.pmin_lbl.config(text=f"{min_power_mw(mx):.3g}")
         self.p_scale.state(["!disabled"] if ready else ["disabled"])
+        if self._slider_hold is not None:
+            if self._busy:
+                return  # the released value stays put while it is being set
+            self._slider_hold = None
         if not self._slider_dragging and st.power_setpoint_mw is not None:
             self.p_var.set(max(min(st.power_setpoint_mw, mx), min_power_mw(mx)))
 
@@ -486,9 +515,13 @@ class SuperKPanel:
         on = link.connected and st is not None
         status = link.status
         ready = on and not self._busy
-        for b in (self.set_btn, self.p_btn):
-            b.configure(state="normal" if (ready and not link.paused) else "disabled")
-        self.rate_btn.configure(state="normal" if ready else "disabled")
+        # While the calibration sweep drives the SuperK only Laser off and closing the shutter work.
+        params = ready and not link.paused
+        for b in (self.set_btn, self.p_btn, self.rate_btn):
+            b.configure(state="normal" if params else "disabled")
+        for e in (self.wl_entry, self.bw_entry, self.p_entry):
+            e.configure(state="normal" if params else "disabled")
+        self.rate_box.configure(state="normal" if params else "disabled")
         self.off_btn.configure(state="normal" if (ready and st.emission_on) else "disabled")
 
         # Connection controls (behind the ⚙; shown by themselves while not connected).
@@ -509,13 +542,16 @@ class SuperKPanel:
         if take:
             who = f"the {link.peer_name}"
             self.take_lbl.config(text=f"Slide all the way to take the SuperK from {who}." if status == "held" else
-                                 f"Slide all the way to try to take the SuperK from NKT CONTROL on {who}."
-                                 if link.blocker == "control_peer" else
-                                 f"Slide all the way to try again (if NKT CONTROL on {who} has it, this takes it).")
+                                 f"Slide all the way to try again. This can't close NKT CONTROL on {who}: "
+                                 "it works only once CONTROL there lets go.")
             if not self.take_frame.winfo_ismapped():
                 self.take_frame.pack(fill="x", pady=(6, 0))
         else:
             self.take_frame.pack_forget()
+        slide_text = "slide to take control" if status == "held" else "slide to try again"
+        if self.slider.text != slide_text:
+            self.slider.text = slide_text
+            self.slider._draw()
         self.slider.set_enabled(take)
         self.disconnect_btn.configure(text="Cancel" if status in ("checking", "requesting") else "Disconnect",
                                       state="normal" if (link.connected or waiting or status == "error") else "disabled")
@@ -566,13 +602,19 @@ class SuperKPanel:
         elif self._busy:
             self._paint_em("...", color, "disabled")
         else:
-            self._paint_em(word, color, "normal" if (on and word != "?") else "disabled")
+            usable = on and word != "?" and (not link.paused or word in ("ON", "AUTO"))  # sweep: close only
+            self._paint_em(word, color, "normal" if usable else "disabled")
 
         if on:
             self.wl_read.config(text=f"{st.center_nm:g} nm")
             info = f"Δλ {st.bandwidth_nm:g} nm"
+            out = ""
             if st.photodiode_mw is not None:
-                info += f" · {st.photodiode_mw:.3g} mW out"
+                out = f"Out: {st.photodiode_mw:.3g} mW average"
+                e = pulse_energy_text(st.photodiode_mw, self.seed / st.picker_ratio if st.picker_ratio else None)
+                if e:
+                    out += f" · {e} per pulse"
+            self.out_lbl.config(text=out)
             if st.moving:
                 info += " · moving"
             if link.paused:
@@ -609,6 +651,7 @@ class SuperKPanel:
         else:
             self.wl_read.config(text="—")
             self.info_read.config(text="")
+            self.out_lbl.config(text="")
             self.pmax_lbl.config(text="")
             self._update_power_bar(None, False)
             self.warn_lbl.config(text="")

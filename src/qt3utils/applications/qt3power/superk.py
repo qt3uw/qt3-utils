@@ -323,8 +323,14 @@ class SuperKFilterControl:
         if ratio < 1:
             raise ValueError("pulse picker ratio must be 1 or more")
         self._write("registerWriteU16", MAIN_MODULE, 0x34, ratio, -1)
-        time.sleep(0.1)
-        state = self._read_state()
+        # The new ratio can take a second or two to read back (TQLM 2026-12-03: a 0.1 s
+        # read-back reported the old ratio although the change went through).
+        deadline = time.monotonic() + 4.0
+        while True:
+            time.sleep(0.2)
+            state = self._read_state()
+            if state.picker_ratio == ratio or time.monotonic() > deadline:
+                break
         if state.picker_ratio != ratio:
             raise RuntimeError(f"The SuperK kept pulse picker ratio {state.picker_ratio} after being set to {ratio} "
                                "(no pulse picker, or not allowed?).")

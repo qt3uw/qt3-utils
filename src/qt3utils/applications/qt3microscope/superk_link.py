@@ -239,7 +239,7 @@ class SuperKLink:
 
     def _control_peer_text(self, sure=False):
         return (f"NKT CONTROL on the {self.peer_name} holds the SuperK{'' if sure else ' (or it is off)'}. "
-                "Close CONTROL there, or slide to try to take it.")
+                "Close CONTROL's link there, then Connect (or slide to try again).")
 
     def _set_held(self):
         self.status, self.held_by = "held", self.peer_name
