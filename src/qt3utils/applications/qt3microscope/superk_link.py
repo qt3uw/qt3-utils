@@ -58,7 +58,8 @@ class SuperKLink:
     status: "not connected", "checking" (asking the other PC), "connecting",
     "connected", "held" (the other microscope holds it; held_by names it),
     "requesting" (asked the other PC to let go), "blocked" (the laser refused or did
-    not answer; blocker says why: control_here, control_peer or off), or "error"
+    not answer; blocker says why: control_here, control_peer, off, or unsure = off or
+    CONTROL on the other PC, whose QT3 Microscope didn't answer), or "error"
     (the link was lost while connected).
 
     While connected it is read every couple of seconds; ``state`` is the last
@@ -316,6 +317,13 @@ class SuperKLink:
                         self.retrying = False
                         self._open()
                 self._widget.after(RETRY_MS, again)
+            elif self.peer and self.peer_reachable is False:
+                # The other PC's QT3 Microscope didn't answer, so CONTROL there can't be ruled out.
+                self.retrying = False
+                self._set_blocked("unsure",
+                                  f"The SuperK isn't answering. It may be off, or NKT CONTROL on the {self.peer_name} "
+                                  f"may have it (QT3 Microscope isn't running there, so it can't check). "
+                                  f"Slide to try again. ({error})")
             else:
                 self.retrying = False
                 self._set_blocked("off",

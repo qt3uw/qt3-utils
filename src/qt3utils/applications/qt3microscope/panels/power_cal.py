@@ -703,7 +703,8 @@ class CalibratedPowerPanel:
         elif sk.status == "blocked":
             self.superk_lbl.config(text={"control_here": "NKT CONTROL on this PC has it",
                                          "control_peer": f"NKT CONTROL on the {sk.peer_name} has it",
-                                         "off": "not answering: is it on?"}.get(sk.blocker, sk.error),
+                                         "off": "not answering: is it on?",
+                                         "unsure": f"not answering: off, or CONTROL on the {sk.peer_name}?"}.get(sk.blocker, sk.error),
                                    fg=C.red)
             self.superk_btn.config(text="Connect")
         elif sk.status == "error":

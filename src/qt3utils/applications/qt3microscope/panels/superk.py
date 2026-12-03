@@ -505,11 +505,13 @@ class SuperKPanel:
         show_ctl = status == "blocked" and link.blocker == "control_here"
         self.connect_btn.configure(text="Show CONTROL" if show_ctl else "Connect",
                                    state="disabled" if (link.connected or waiting or status == "held") else "normal")
-        take = status == "held" or (status == "blocked" and link.blocker == "control_peer")
+        take = status == "held" or (status == "blocked" and link.blocker in ("control_peer", "unsure"))
         if take:
             who = f"the {link.peer_name}"
             self.take_lbl.config(text=f"Slide all the way to take the SuperK from {who}." if status == "held" else
-                                 f"Slide all the way to try to take the SuperK from NKT CONTROL on {who}.")
+                                 f"Slide all the way to try to take the SuperK from NKT CONTROL on {who}."
+                                 if link.blocker == "control_peer" else
+                                 f"Slide all the way to try again (if NKT CONTROL on {who} has it, this takes it).")
             if not self.take_frame.winfo_ismapped():
                 self.take_frame.pack(fill="x", pady=(6, 0))
         else:
@@ -527,7 +529,8 @@ class SuperKPanel:
             "held": f"The {link.held_by} QT3 Microscope has the SuperK",
             "blocked": {"control_here": "NKT CONTROL on this PC has the SuperK",
                         "control_peer": f"NKT CONTROL on the {link.peer_name} has the SuperK",
-                        "off": "The SuperK isn't answering: is it turned on?"}.get(link.blocker, "Could not connect"),
+                        "off": "The SuperK isn't answering: is it turned on?",
+                        "unsure": f"The SuperK isn't answering: off, or NKT CONTROL on the {link.peer_name}?"}.get(link.blocker, "Could not connect"),
             "error": "Lost the SuperK link",
         }.get(status, "Not connected"))
         if link.peer:
@@ -612,7 +615,7 @@ class SuperKPanel:
             self.wd_lbl.config(text="")
             text = {"held": f"in use by {link.held_by}", "error": "link lost",
                     "blocked": {"control_here": "CONTROL has it", "control_peer": f"CONTROL on {link.peer_name}",
-                                "off": "not answering"}.get(link.blocker, "not connected")}.get(status, "")
+                                "off": "not answering", "unsure": "not answering"}.get(link.blocker, "not connected")}.get(status, "")
             if not text and status != "not connected":
                 text = self.conn_var.get().lower()
             # Plain "not connected" stays off the header: the Connect button says it (Kendall 2026-12-03).
