@@ -44,6 +44,7 @@ SETTLE_TOL = 0.01  # within this fraction
 SETTLE_ABS_TOL_MW = 0.0005  # or this much (for near-dark readings)
 SETTLE_TIMEOUT_S = 20.0
 METER_DARK_WARN_MW = 0.02
+SUPERK_SETTLE_MS = 2000  # emission on -> shutter open (as the SuperK section turns on)
 METER_WL_TOLERANCE_NM = 0.6
 COMPARE_LOG_DIR = Path.home() / ".qt3utils" / "qt3power_compare"
 COMPARE_LOG_S = 1.0  # one log line per second
@@ -205,6 +206,7 @@ class CalibrateTab:
         self.dark = {}  # key -> (photodiode V, meter mW or None)
         self._busy = None  # "dark" or "add" while waiting for the meter / DAQ
         self._sweep = None  # running SuperK sweep state
+        self._sweep_starting = False  # Start pressed: taking the dark / turning the SuperK on
         self._closed = False
         self._build()
         self._pick_detector()
@@ -308,8 +310,17 @@ class CalibrateTab:
         self.lbl_meter.pack(side="right", padx=(12, 0))
         crow = ttk.Frame(meter)
         crow.pack(fill="x", padx=6, pady=(0, 4))
-        self.lbl_compare = _Label(crow, text="", fg=C.muted, justify="left", wraplength=self.px(330))
-        self.lbl_compare.pack(side="top", anchor="w")
+        # Fixed width: the text changes every reading and must not resize the column.
+        self.lbl_compare = _Label(crow, text="", fg=C.muted, justify="left", anchor="nw", width=1,
+                                  wraplength=self.px(330))
+        self.lbl_compare.pack(side="top", fill="x")
+        # Room for two lines, always: the frame neither grows nor shrinks with the text.
+        from tkinter import font as tkfont
+        crow.configure(height=2 * tkfont.nametofont("TkDefaultFont").metrics("linespace") + 4)
+        crow.pack_propagate(False)
+        # Wrap at whatever width the column gives it (the label never asks for more).
+        self.lbl_compare.bind("<Configure>",
+                              lambda e: self.lbl_compare.config(wraplength=max(e.width - 4, self.px(120))))
         lrow = ttk.Frame(meter)
         lrow.pack(fill="x", padx=6, pady=(0, 4))
         self.var_log = tk.BooleanVar(value=False)
@@ -750,8 +761,12 @@ class CalibrateTab:
 
     # -- dark --------------------------------------------------------------------
     def _dark_laser(self):
-        """The laser panel, when it switches the laser this detector sees now (VQLM: 532 nm), else None."""
+        """What switches the laser this detector sees now, else None: the laser panel (VQLM: 532 nm),
+        or the SuperK (its shutter) when the detector follows a connected SuperK."""
         name = self.name()
+        sk = self.panel.superk
+        if sk is not None and sk.connected and self.panel._superk_follows(name):
+            return _SuperKSwitch(sk, self.win)
         want = next((d.get("dark_laser") for d in self.panel.detectors if d["name"] == name), None)
         laser = getattr(self.panel.hub, "laser", None)
         if not want or laser is None or self.panel.laser_of(name) != str(want):
@@ -1014,21 +1029,18 @@ class CalibrateTab:
                 self.lbl_sweep.config(text=why, fg=C.muted)
             elif not why and self.lbl_sweep.cget("text").startswith(("The sweep needs", "Connect the")):
                 self.lbl_sweep.config(text="")
-        self.btn_sweep.configure(state="normal" if (not running and why is None and self._busy is None)
+        self.btn_sweep.configure(state="normal" if (not running and why is None and self._busy is None
+                                                    and not self._sweep_starting)
                                  else "disabled")
 
     def start_sweep(self):
-        if self._busy or self._sweep is not None:
+        if self._busy or self._sweep is not None or self._sweep_starting:
             return
         if self._wl_blocked():
             return
         self._update_state()
         if self.current_key() != self.key:
             messagebox.showerror("Sweep", self.lbl_hint.cget("text"), parent=self.win)
-            return
-        if self.current_key() not in self.dark:
-            messagebox.showerror("Sweep", "Measure the dark first (SuperK emission off or the beam blocked).",
-                                 parent=self.win)
             return
         from qt3utils.applications.qt3power.main import parse_number_list, parse_wavelength_list
         try:
@@ -1052,9 +1064,45 @@ class CalibrateTab:
         n = len(wls) * len(fracs)
         if not messagebox.askyesno(
                 "Sweep", f"Record {n} points ({len(wls)} wavelengths x {len(fracs)} powers) at {bw:g} nm "
-                f"bandwidth? About {n * 2.5 / 60:.0f} min.\n\nThe SuperK filter will be changed (emission is "
-                "not touched) and restored at the end. Keep the meter where it is.", parent=self.win):
+                f"bandwidth? About {n * 2.5 / 60:.0f} min.\n\nFirst a new dark is taken with the SuperK shutter "
+                "closed, then the SuperK is turned on (emission on, shutter open). The filter will be changed "
+                "and restored at the end. Keep the meter where it is.", parent=self.win):
             return
+        self.lbl_sweep.config(text="Taking a new dark (shutter closed)...", fg=C.muted)
+        self._sweep_starting = True
+        self.measure_dark(then=lambda ok: self._sweep_after_dark(ok, wls, fracs, bw, tol))
+
+    def _sweep_after_dark(self, ok, wls, fracs, bw, tol):
+        if self._closed:
+            return
+        if not ok or self.current_key() not in self.dark:
+            self._sweep_starting = False
+            self.lbl_sweep.config(text="Sweep not started: the dark reading failed.", fg=C.red)
+            self._update_state()
+            return
+        sw = self._dark_laser()
+        if sw is not None and sw.laser_state is not True:
+            self.lbl_sweep.config(text="Turning the SuperK on...", fg=C.muted)
+
+            def on(ok2, err):
+                if self._closed:
+                    return
+                if not ok2:
+                    self._sweep_starting = False
+                    self.lbl_sweep.config(text=f"Sweep not started: could not turn the SuperK on ({err}).",
+                                          fg=C.red)
+                    self._update_state()
+                    return
+                self._begin_sweep(wls, fracs, bw, tol)
+            sw.switch(True, on)
+            return
+        self._begin_sweep(wls, fracs, bw, tol)
+
+    def _begin_sweep(self, wls, fracs, bw, tol):
+        self._sweep_starting = False
+        if self._busy or self._sweep is not None:
+            return
+        n = len(wls) * len(fracs)
         sk = self.panel.superk
         self._sweep = {"wls": wls, "fracs": fracs, "bw": bw, "tol": tol, "i_wl": 0, "i_p": 0, "n": n, "done": 0,
                        "skipped": [], "t0": time.monotonic(), "original": sk.state}
@@ -1276,3 +1324,44 @@ class CalibrateTab:
 
 def _fmt_mw(p):
     return f"{p * 1000:.4g} µW" if abs(p) < 0.1 else f"{p:.4g} mW"
+
+
+class _SuperKSwitch:
+    """The SuperK made to look like the laser panel for the dark reading and the sweep:
+    off = shutter closed; on = emission on (shutter closed, then a settle) and shutter open."""
+
+    def __init__(self, link, widget):
+        self.link = link
+        self.widget = widget
+
+    @property
+    def laser_state(self):
+        st = self.link.state
+        if st is None or getattr(st, "emission_on", None) is None:
+            return None
+        return bool(st.emission_on) and getattr(st, "shutter", None) not in (0, None)
+
+    def switch(self, on, then):
+        link = self.link
+
+        def fail(e):
+            then(False, str(e))
+        if not on:
+            link.set_shutter(False, lambda _s: then(True, None), fail)
+            return
+
+        def open_shutter():
+            if not link.connected:
+                then(False, "lost the SuperK link")
+                return
+            link.set_shutter(True, lambda _s: then(True, None), fail)
+
+        def emission(_s=None):
+            link.set_emission(True, lambda _s: self.widget.after(SUPERK_SETTLE_MS, open_shutter), fail)
+        st = link.state
+        if st is not None and getattr(st, "emission_on", False):
+            open_shutter()
+        elif st is not None and getattr(st, "shutter", None) == 0:
+            emission()
+        else:
+            link.set_shutter(False, emission, fail)
