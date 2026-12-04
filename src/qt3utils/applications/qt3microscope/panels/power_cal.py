@@ -24,7 +24,7 @@ typed in.
 
 Setups list their own detectors and optics in the profile (power: detectors:
 and optics:). A detector that sees different lasers depending on a flip
-mirror (the VQLM's PDA100A2: 532 nm laser with M5 up, SuperK with M5 down)
+mirror (the VQLM's PDA100A2: 532 nm laser with M5 down, SuperK with M5 up)
 has a laser: entry naming an optics slot and the mirror. The slot then
 follows the mirror, so the newest calibration for that laser (and gain)
 loads by itself, and each laser keeps its own wavelength (fixed_wavelength_nm
@@ -137,7 +137,7 @@ class CalibratedPowerPanel:
             self.wavelengths[name] = self._laser_wavelength(name)
         self.cals = {d["name"]: cal.DetectorCalibration(d["name"]) for d in self.detectors}
         # Detectors whose wavelength and linewidth come from the SuperK: superk: true (always),
-        # or superk: <laser> (only while the detector sees that laser, e.g. VQLM M5 down).
+        # or superk: <laser> (only while the detector sees that laser, e.g. VQLM M5 up).
         self.superk_dets = {d["name"]: d["superk"] for d in self.detectors if d.get("superk")}
         self.superk = None
         if self.superk_dets:
@@ -638,7 +638,7 @@ class CalibratedPowerPanel:
         return bool(flippers.white_light_in())
 
     def _laser_tick(self):
-        """Follow the flip mirror that picks each detector's laser (VQLM: M5 up 532 nm, down SuperK)."""
+        """Follow the flip mirror that picks each detector's laser (VQLM: M5 down 532 nm, up SuperK)."""
         if self._closing:
             return
         flippers = getattr(self.hub, "flippers", None)

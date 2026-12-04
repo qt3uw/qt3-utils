@@ -76,9 +76,10 @@ QT3MICROSCOPE:
             clock_terminal: "", read_write_timeout: 10, sample_time: 0.01, warn_zero_counts: true}
     # Power at objective: one PDA100A2 behind a beam sampler, read in
     # hardware-timed bursts and converted with qt3power calibrations (files in
-    # ~/.qt3utils/qt3power_calibrations). It sees the 532 nm laser with M5 up
-    # and the SuperK with M5 down, so its "Laser" setting follows M5 and the
-    # newest calibration for that laser and gain loads by itself. The VQLM has
+    # ~/.qt3utils/qt3power_calibrations). It sees the 532 nm laser with M5 down
+    # and the SuperK with M5 up (M5 turned around 2026-12-04), so its "Laser"
+    # setting follows M5 and the newest calibration for that laser and gain
+    # loads by itself. The VQLM has
     # no optics model: a calibration measures the whole path at the objective.
     # uncalibrated_v_to_mw: the old VQLM qt3power quadratic (mW from volts,
     # highest power first), used for 532 nm until it has a calibration.
@@ -102,7 +103,7 @@ QT3MICROSCOPE:
         - name: PDA100A2
           channel: ai4
           label: "PDA100A2"
-          laser: {slot: Laser, mirror: M5, up: 532nm, down: SuperK}
+          laser: {slot: Laser, mirror: M5, up: SuperK, down: 532nm}
           fixed_wavelength_nm: {532nm: 532}
           # Calibrate turns this laser off with the Laser (QICK-DAWG) panel for its dark reading.
           dark_laser: 532nm
@@ -160,14 +161,16 @@ QT3MICROSCOPE:
       sync_pulse_high_ms: 15.0
       flippers:
         # tip: what the mirror does, shown in its button's tooltip (Kendall, 2026-12-02).
-        - {name: M5, line: port1/line2, tip: "↓ SuperK"}
+        # M5 and M9 were turned around 2026-12-04 (Kendall): in the beam when
+        # UP. The other mirrors are still in the beam when down.
+        - {name: M5, line: port1/line2, tip: "↑ SuperK"}
         - {name: M6, line: port1/line3, tip: "↓ SPCM"}
         - {name: M7, line: port1/line4, tip: "↓ Camera, ↑ Spectrometer"}
         - {name: M8, line: port1/line5, tip: "↓ g(2)"}
-        # White light mirror (Kendall, 2026-12-02): down puts the white light
-        # source in, which blocks both lasers; up takes it out.
-        - {name: M9, line: port1/line6, tip: "↓ WL"}
-      white_light: {mirror: M9, in: down}
+        # White light mirror (Kendall, 2026-12-02): up puts the white light
+        # source in, which blocks both lasers; down takes it out.
+        - {name: M9, line: port1/line6, tip: "↑ WL"}
+      white_light: {mirror: M9, in: up}
       # Automatic switching (File > Preferences): which mirrors move when the
       # Camera tab opens ("camera") and when the scan tabs open or a scan or the
       # scope starts ("counter"). M5 (532 nm / SuperK) is not listed, so the
@@ -176,17 +179,17 @@ QT3MICROSCOPE:
       # Camera tab leaves the white light as it is.
       auto:
         camera: {M6: up, M7: down}
-        counter: {M9: up, M6: down, M8: up}
+        counter: {M9: down, M6: down, M8: up}
       # full_row: true gives a preset a row to itself. "WL - Camera" leaves M5
       # alone, so the laser choice comes back when the white light goes out.
       # The laser presets take the white light out.
       presets:
-        - {label: "WL - Camera", targets: {M9: down, M6: up, M7: down}, full_row: true}
-        - {label: "532nm - Camera", targets: {M9: up, M5: up, M6: up, M7: down}}
-        - {label: "532nm - SPCM - Confocal", targets: {M9: up, M5: up, M6: down, M8: up}}
-        - {label: "532nm - SPCM - g(2)", targets: {M9: up, M5: up, M6: down, M8: down}}
-        - {label: "532nm - Spectrometer", targets: {M9: up, M5: up, M6: up, M7: up}}
-        - {label: "SuperK - Camera", targets: {M9: up, M5: down, M6: up, M7: down}}
-        - {label: "SuperK - SPCM - Confocal", targets: {M9: up, M5: down, M6: down, M8: up}}
-        - {label: "SuperK - SPCM - g(2)", targets: {M9: up, M5: down, M6: down, M8: down}}
-        - {label: "SuperK - Spectrometer", targets: {M9: up, M5: down, M6: up, M7: up}}
+        - {label: "WL - Camera", targets: {M9: up, M6: up, M7: down}, full_row: true}
+        - {label: "532nm - Camera", targets: {M9: down, M5: down, M6: up, M7: down}}
+        - {label: "532nm - SPCM - Confocal", targets: {M9: down, M5: down, M6: down, M8: up}}
+        - {label: "532nm - SPCM - g(2)", targets: {M9: down, M5: down, M6: down, M8: down}}
+        - {label: "532nm - Spectrometer", targets: {M9: down, M5: down, M6: up, M7: up}}
+        - {label: "SuperK - Camera", targets: {M9: down, M5: up, M6: up, M7: down}}
+        - {label: "SuperK - SPCM - Confocal", targets: {M9: down, M5: up, M6: down, M8: up}}
+        - {label: "SuperK - SPCM - g(2)", targets: {M9: down, M5: up, M6: down, M8: down}}
+        - {label: "SuperK - Spectrometer", targets: {M9: down, M5: up, M6: up, M7: up}}

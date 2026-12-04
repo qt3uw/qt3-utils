@@ -12,7 +12,7 @@ state yet, it sets every line UP, as qt3mirror's Connect does. Mirror
 names, lines and presets come from the profile, in qt3mirror's YAML layout
 (any number of mirrors; a preset with full_row: true gets a row to itself).
 
-white_light: {mirror: M9, in: down} names a mirror that puts a white light
+white_light: {mirror: M9, in: up} names a mirror that puts a white light
 source in the path and blocks the lasers (VQLM, 2026-12-02). Its chip is
 amber while the white light is in and automatic mirrors are off, and white_light_in() tells other panels
 (power) about it. A mirror's tip: shows in its chip's tooltip.
