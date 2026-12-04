@@ -284,6 +284,7 @@ class CalibrateTab:
             det_box.configure(state="disabled")
         self.lbl_setup = _Label(left, text="", justify="left", anchor="w", wraplength=self.px(380))
         self.lbl_setup.pack(fill="x", padx=10, pady=(0, 4))
+        _no_grow(self.lbl_setup, self.px(120))
 
         wl_row = ttk.Frame(left)
         wl_row.pack(fill="x", **pad)
@@ -293,8 +294,9 @@ class CalibrateTab:
         self.ent_wl.bind("<Return>", lambda _e: self._typed_wavelength())
         self.ent_wl.bind("<KP_Enter>", lambda _e: self._typed_wavelength())
         self.ent_wl.bind("<FocusOut>", lambda _e: self._typed_wavelength())
-        self.lbl_wl = _Label(wl_row, text="", fg=C.muted)
-        self.lbl_wl.pack(side="left", padx=4)
+        self.lbl_wl = _Label(wl_row, text="", fg=C.muted, anchor="w")
+        self.lbl_wl.pack(side="left", padx=4, fill="x", expand=True)
+        _no_grow(self.lbl_wl, self.px(60))
         ToolTip(self.ent_wl, "The power panel's wavelength for this detector (the same box). "
                              "The meter is set to it automatically.")
 
@@ -304,30 +306,31 @@ class CalibrateTab:
         mrow.pack(fill="x", padx=6, pady=4)
         self.btn_meter = ttk.Button(mrow, text="Connect", command=self.toggle_meter)
         self.btn_meter.pack(side="left")
-        self.lbl_meter_status = _Label(mrow, text="not connected", fg=C.muted)
-        self.lbl_meter_status.pack(side="left", padx=6)
-        self.lbl_meter = _Label(mrow, text="--", font=("TkDefaultFont", 14, "bold"), fg=C.reading)
+        # Fixed widths: the reading and status change every poll and must not resize the column.
+        self.lbl_meter = _Label(mrow, text="--", font=("TkDefaultFont", 14, "bold"), fg=C.reading,
+                                width=9, anchor="e")
         self.lbl_meter.pack(side="right", padx=(12, 0))
+        self.lbl_meter_status = _Label(mrow, text="not connected", fg=C.muted, anchor="w", justify="left")
+        self.lbl_meter_status.pack(side="left", padx=6, fill="x", expand=True)
+        _no_grow(self.lbl_meter_status, self.px(60))
         crow = ttk.Frame(meter)
         crow.pack(fill="x", padx=6, pady=(0, 4))
         # Fixed width: the text changes every reading and must not resize the column.
-        self.lbl_compare = _Label(crow, text="", fg=C.muted, justify="left", anchor="nw", width=1,
-                                  wraplength=self.px(330))
+        self.lbl_compare = _Label(crow, text="", fg=C.muted, justify="left", anchor="nw")
         self.lbl_compare.pack(side="top", fill="x")
+        _no_grow(self.lbl_compare, self.px(120))
         # Room for two lines, always: the frame neither grows nor shrinks with the text.
         from tkinter import font as tkfont
         crow.configure(height=2 * tkfont.nametofont("TkDefaultFont").metrics("linespace") + 4)
         crow.pack_propagate(False)
-        # Wrap at whatever width the column gives it (the label never asks for more).
-        self.lbl_compare.bind("<Configure>",
-                              lambda e: self.lbl_compare.config(wraplength=max(e.width - 4, self.px(120))))
         lrow = ttk.Frame(meter)
         lrow.pack(fill="x", padx=6, pady=(0, 4))
         self.var_log = tk.BooleanVar(value=False)
         ttk.Checkbutton(lrow, text="Log to file (1/s)", variable=self.var_log,
                         command=self._toggle_compare_log).pack(side="left")
-        self.lbl_log = _Label(lrow, text="", fg=C.muted)
-        self.lbl_log.pack(side="left", padx=6)
+        self.lbl_log = _Label(lrow, text="", fg=C.muted, anchor="w", justify="left")
+        self.lbl_log.pack(side="left", padx=6, fill="x", expand=True)
+        _no_grow(self.lbl_log, self.px(60))
         ToolTip(crow, "The power panel's reading against the meter (minus the meter's dark, when measured), "
                       "for the detector, laser, optics and gain set now. A drift here with nothing touched means "
                       "the share of light reaching the photodiode changed (polarization, pointing), "
@@ -341,8 +344,9 @@ class CalibrateTab:
         self._dark_frame = dark
         self.btn_dark = ttk.Button(dark, text="Take dark", command=self.measure_dark)
         self.btn_dark.pack(side="left")
-        self.lbl_dark = _Label(dark, text="not measured", fg=C.muted, justify="left")
-        self.lbl_dark.pack(side="left", padx=6)
+        self.lbl_dark = _Label(dark, text="not measured", fg=C.muted, justify="left", anchor="w")
+        self.lbl_dark.pack(side="left", padx=6, fill="x", expand=True)
+        _no_grow(self.lbl_dark, self.px(60))
         self._dark_tip = ""
         ToolTip(self.lbl_dark, lambda: self._dark_tip or "Dark: once per laser and gain.")
         ToolTip(self.btn_dark, lambda: (
@@ -1005,8 +1009,9 @@ class CalibrateTab:
                     f"(at least {SETTLE_MIN_S:g} s, then the averages of two {SETTLE_WINDOW_S:g} s windows agree "
                     "within 'Settle within'), then read the photodiode and add the point. The SuperK's filter "
                     "settings are restored at the end. Emission is never touched.")
-        self.lbl_sweep = _Label(frm, text="", fg=C.muted, anchor="w", justify="left", wraplength=self.px(330))
+        self.lbl_sweep = _Label(frm, text="", fg=C.muted, anchor="w", justify="left")
         self.lbl_sweep.pack(fill="x", padx=6, pady=(0, 4))
+        _no_grow(self.lbl_sweep, self.px(120))
 
     def _update_sweep_buttons(self, blocked=None):
         if not hasattr(self, "btn_sweep"):
@@ -1320,6 +1325,13 @@ class CalibrateTab:
         else:
             self.win.deiconify()
             self.win.lift()
+
+
+def _no_grow(label, min_wrap):
+    """A label whose changing text never widens its column: it asks for no width and wraps at
+    whatever width the layout gives it."""
+    label.configure(width=1, wraplength=min_wrap)
+    label.bind("<Configure>", lambda e: label.configure(wraplength=max(e.width - 4, min_wrap)), add="+")
 
 
 def _fmt_mw(p):
