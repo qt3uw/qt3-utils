@@ -1070,12 +1070,21 @@ class ImageScanTab(_PlotTab):
             from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
         except Exception:
             return
-        w, h = int(230 * self.scale), int(110 * self.scale)
-        self.hist_fig = Figure(figsize=(w / (96 * self.scale), h / (96 * self.scale)), dpi=96 * self.scale)
+        # The canvas asks for almost no width and stretches across the settings
+        # column, so it can never widen the column (on a scaled 4K screen
+        # matplotlib draws a fixed-size figure bigger than asked). The figure
+        # follows the canvas size through matplotlib's own resize handling.
+        h = int(110 * self.scale)
+        # dpi 96: matplotlib already multiplies by the Windows display scaling.
+        self.hist_fig = Figure(figsize=(2.4, 1.15), dpi=96)
         self.hist_canvas = FigureCanvasTkAgg(self.hist_fig, master=self.left)
         wid = self.hist_canvas.get_tk_widget()
-        wid.configure(width=w, height=h, highlightthickness=0)
-        wid.grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        wid.configure(width=1, height=h, highlightthickness=0)
+        wid.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 2))
+        # When the canvas is first shown, matplotlib sets its size back to the
+        # figure's size times the display scaling; ask for the small size again.
+        wid.bind("<Map>", lambda e: wid.after_idle(lambda: wid.configure(width=1, height=h)), add="+")
+        self.hist_canvas.mpl_connect("resize_event", lambda e: self._draw_histogram())
         self.hist_canvas.mpl_connect("button_press_event", self._hist_press)
         self.hist_canvas.mpl_connect("motion_notify_event", self._hist_motion)
         self.hist_canvas.mpl_connect("button_release_event", self._hist_release)
