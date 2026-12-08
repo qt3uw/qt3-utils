@@ -4,7 +4,8 @@ Scan tabs: confocal image scans and line scans (position optimization).
 Formerly qdlscan: this is qt3scan (the renamed qdlscan) in the middle tabs of
 QT3 Microscope. It uses qt3scan's ScanController for the moves and counting,
 the same settings (range, pixels, time per row; line range XY/Z, pixels,
-time), the same snake scan, Gaussian fit for Optimize X/Y/Z, right-click
+time), the same snake scan, Gaussian fit for Optimize X/Y/Z (limited to the
+highest peak when a scan shows two or more), right-click
 "Go to position", and the same HDF5 file layout when saving.
 
 Differences from the standalone qdlscan windows:
@@ -66,21 +67,157 @@ def centered_range(center, span, lo, hi):
     return mn, mx, center
 
 
-def gaussian_peak(xs, ys, start, lo, hi):
-    """qdlscan's Gaussian optimization: fitted center, or start if the fit fails."""
+def _smooth(ys):
+    """Light [1, 2, 1] smoothing, edges kept, so single-pixel noise does not look like a peak."""
+    if len(ys) < 3:
+        return ys.copy()
+    sm = ys.copy()
+    sm[1:-1] = 0.25 * ys[:-2] + 0.5 * ys[1:-1] + 0.25 * ys[2:]
+    return sm
+
+
+def peak_window(xs, ys):
+    """Pick the highest peak and the part of the scan that belongs to it.
+
+    Returns (i0, i1, i_peak, n_peaks): the fit uses points i0..i1 (inclusive).
+    Peaks are local maxima of the lightly smoothed data that stand out from
+    the dips beside them by more than the noise (and by 10% of the scan's
+    full swing). With two or more peaks, the window around the highest one
+    ends at the lowest point between it and each neighboring peak, so the
+    other peak no longer pulls the fit toward the middle. With one peak the
+    window is the whole scan, as before."""
+    n = len(ys)
+    sm = _smooth(ys)
+    top = int(np.argmax(sm))
+    if n < 5:
+        return 0, n - 1, top, 1
+    from scipy.signal import find_peaks
+    d2 = np.diff(ys, 2)
+    noise = 1.4826 * float(np.median(np.abs(d2 - np.median(d2)))) / np.sqrt(6)  # per-pixel noise, robust
+    swing = float(sm.max() - sm.min())
+    prominence = max(5 * noise, 0.1 * swing, 1e-12)
+    # Pad with the lowest value so a peak at either end of the scan still counts.
+    padded = np.concatenate(([sm.min()], sm, [sm.min()]))
+    peaks, _ = find_peaks(padded, prominence=prominence)
+    peaks = [int(p) - 1 for p in peaks]
+    if not peaks:
+        return 0, n - 1, top, 0
+    best = max(peaks, key=lambda p: sm[p])
+    left = [p for p in peaks if p < best]
+    right = [p for p in peaks if p > best]
+    i0 = left[-1] + int(np.argmin(sm[left[-1]:best + 1])) if left else 0
+    i1 = best + int(np.argmin(sm[best:right[0] + 1])) if right else n - 1
+    return i0, i1, best, len(peaks)
+
+
+def _g1(x, a, x0, sigma, c):
+    return a * np.exp(-(x - x0) ** 2 / (2 * sigma ** 2)) + c
+
+
+def _g2(x, a1, x1, s1, a2, x2, s2, c):
+    return _g1(x, a1, x1, s1, 0.0) + _g1(x, a2, x2, s2, 0.0) + c
+
+
+# A second Gaussian is used only when it fits this much better than one
+# (F statistic for the 3 extra parameters), so noise on a single peak does
+# not split it in two.
+TWO_PEAK_F = 10.0
+
+
+def gaussian_peak(xs, ys, start, lo, hi, info=None):
+    """qdlscan's Gaussian optimization, made to go to the higher of two peaks.
+
+    Returns (center, fitted).
+    1. peak_window: when the scan shows separate peaks (a real dip between
+       them), only the part around the highest one is fitted.
+    2. In that part, one Gaussian and the sum of two Gaussians are both
+       fitted. Two are kept only when they fit clearly better (TWO_PEAK_F),
+       which is what two overlapping peaks with no dip between them look like.
+    3. The result is where the kept curve is highest: the center of one
+       Gaussian, or the top of the taller of two overlapping ones, instead of
+       the point between them that a single Gaussian settles on.
+    If nothing fits, the top of the highest peak is used when several were
+    found, and start otherwise (as qdlscan). info (a dict), if given, gets
+    the fitted window, the number of peaks, and the fitted curve."""
     from scipy.optimize import curve_fit
 
-    def f(x, a, x0, sigma, c):
-        return a * np.exp(-(x - x0) ** 2 / (2 * sigma ** 2)) + c
-
-    i = int(np.nanargmax(ys))
-    p0 = [ys[i] - np.nanmin(ys), xs[i], 0.300, np.nanmin(ys)]
-    try:
-        p, _ = curve_fit(f, xs, ys, p0=p0, bounds=[[100, lo, 0.250, 0], [np.inf, hi, np.inf, np.inf]])
-        return float(p[1]), True
-    except Exception as e:
-        logger.info("Failed to find maximum: %s", e)
+    xs, ys = np.asarray(xs, dtype=float), np.asarray(ys, dtype=float)
+    ok = np.isfinite(ys)
+    xs, ys = xs[ok], ys[ok]
+    if len(ys) == 0:
         return start, False
+    if xs[0] > xs[-1]:
+        xs, ys = xs[::-1], ys[::-1]
+    i0, i1, ip, n_peaks = peak_window(xs, ys)
+    whole = i0 == 0 and i1 == len(ys) - 1
+    wlo, whi = float(xs[i0]), float(xs[i1])
+    if info is not None:
+        info.update(window=(wlo, whi), n_peaks=n_peaks, whole=whole, overlapping=False, curve=None)
+    wx, wy = xs[i0:i1 + 1], ys[i0:i1 + 1]
+    clo, chi = max(lo, wlo), min(hi, whi)
+    width = max(whi - wlo, 0.5)
+    fit1 = None
+    if len(wy) >= 4 and chi > clo:
+        i = int(np.argmax(_smooth(wy)))
+        base = max(float(np.min(wy)), 0.0)
+        p0 = [max(wy[i] - base, 101.0), float(np.clip(wx[i], clo, chi)), 0.300, base]
+        try:
+            p, _ = curve_fit(_g1, wx, wy, p0=p0, bounds=[[100, clo, 0.250, 0], [np.inf, chi, np.inf, np.inf]])
+            fit1 = p
+        except Exception as e:
+            logger.info("Failed to find maximum: %s", e)
+    if fit1 is not None:
+        rss1 = float(np.sum((wy - _g1(wx, *fit1)) ** 2))
+        best, rss2 = None, np.inf
+        n = len(wy)
+        # Skip the two-Gaussian fit when one Gaussian already fits to within
+        # the noise (the usual single peak): that keeps Optimize as fast as before.
+        d2 = np.diff(wy, 2)
+        noise2 = (1.4826 * float(np.median(np.abs(d2 - np.median(d2))))) ** 2 / 6 if n >= 5 else 0.0
+        misfit = noise2 <= 0 or rss1 / max(n - 4, 1) > 2.0 * noise2
+        if n >= 10 and misfit:
+            a, x0, sg, c = fit1
+            resid = wy - _g1(wx, *fit1)
+            xr = float(wx[int(np.argmax(_smooth(resid)))])
+            starts = [(x0 - k * sg, x0 + k * sg) for k in (0.5, 1.0)] + [(x0, xr)]
+            lb = [0, clo, 0.250, 0, clo, 0.250, 0]
+            ub = [np.inf, chi, width, np.inf, chi, width, np.inf]
+            for xa, xb in starts:
+                q0 = [a / 2, float(np.clip(xa, clo, chi)), max(sg / 2, 0.26), a / 2,
+                      float(np.clip(xb, clo, chi)), max(sg / 2, 0.26), c]
+                try:
+                    q, _ = curve_fit(_g2, wx, wy, p0=q0, bounds=[lb, ub], maxfev=1000)
+                except Exception:
+                    continue
+                r = float(np.sum((wy - _g2(wx, *q)) ** 2))
+                if r < rss2:
+                    best, rss2 = q, r
+        F = ((rss1 - rss2) / 3) / (rss2 / (n - 7)) if best is not None and rss2 > 0 else 0.0
+        two = best is not None and F > TWO_PEAK_F and min(best[0], best[3]) > 0.1 * max(best[0], best[3]) \
+            and abs(best[1] - best[4]) > 0.5 * min(best[2], best[5])
+        fine = np.linspace(clo, chi, 2001)
+        if two:
+            model = _g2(fine, *best)
+            center = float(fine[int(np.argmax(model))])
+            logger.info("Two overlapping peaks (F %.1f): %.3f (%.0f cts/s) and %.3f (%.0f cts/s); going to %.3f",
+                        F, best[1], best[0], best[4], best[3], center)
+        else:
+            model = _g1(fine, *fit1)
+            center = float(fit1[1])
+        if info is not None:
+            info.update(overlapping=bool(two), curve=(fine, model))
+        return center, True
+    if whole:  # one peak (or none) and no fit: stay put, as qdlscan
+        return start, False
+    # Several peaks: top of a parabola through the highest smoothed point and its neighbors.
+    sm = _smooth(ys)
+    if 0 < ip < len(ys) - 1:
+        y0, y1, y2 = sm[ip - 1], sm[ip], sm[ip + 1]
+        den = y0 - 2 * y1 + y2
+        off = 0.5 * (y0 - y2) / den if den < 0 else 0.0
+        logger.info("Using the top of the highest peak instead of a fit.")
+        return float(np.clip(xs[ip] + off * (xs[ip + 1] - xs[ip]), lo, hi)), False
+    return float(np.clip(xs[ip], lo, hi)), False
 
 
 def _mmss(seconds):
@@ -503,22 +640,27 @@ class ImageScanTab(_PlotTab):
         self.pause_btn.grid(row=0, column=1, padx=1)
         self.cancel_btn.grid(row=0, column=2, padx=1)
         self._heading(r + 5, "Image settings")
-        self.min_e = self._entry(r + 6, "Minimum (cts/s)", 0)
-        self.max_e = self._entry(r + 7, "Maximum (cts/s)", 5000)
+        # Histogram of the shown scan's pixels, with the Minimum and Maximum
+        # as bars you can drag (see the histogram section below).
+        self._build_histogram(r + 6)
+        self.min_e = self._entry(r + 7, "Minimum (cts/s)", 0)
+        self.max_e = self._entry(r + 8, "Maximum (cts/s)", 5000)
+        for e in (self.min_e, self.max_e):  # Enter in either box = Normalize
+            e.bind("<Return>", lambda ev: self.set_norm())
         nb = ttk.Frame(self.left)
-        nb.grid(row=r + 8, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        nb.grid(row=r + 9, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Button(nb, text="Normalize", command=self.set_norm).pack(side="left")
         ttk.Button(nb, text="Auto", command=self.auto_norm).pack(side="left", padx=4)
         self.pos_var = tk.StringVar(value="")
         ttk.Label(self.left, textvariable=self.pos_var, justify="left",
-                  wraplength=int(230 * scale)).grid(row=r + 9, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                  wraplength=int(230 * scale)).grid(row=r + 10, column=0, columnspan=2, sticky="w", pady=(10, 0))
         # Set by the window: switches to the XYZ Optimization tab.
         self.on_optimize = None
         self.optimize_btn = ttk.Button(self.left, text="Optimize Position",
                                        command=lambda: self.on_optimize and self.on_optimize())
-        self.optimize_btn.grid(row=r + 10, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.optimize_btn.grid(row=r + 11, column=0, columnspan=2, sticky="w", pady=(4, 0))
         self.status = ScanProgress(self.left, engine.hub, "Image scan", scale)
-        self.status.grid(row=r + 11, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.status.grid(row=r + 12, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         self.status.finish()
         self._lock_left_width()
         self._show_position()
@@ -905,6 +1047,163 @@ class ImageScanTab(_PlotTab):
 
         self.engine.submit("scan stop", stop_job, done)
 
+    # -- histogram -----------------------------------------------------------
+    HIST_BINS = 60
+    GRAB_PX = 8  # how close (screen pixels) a click must be to a bar to grab it
+
+    def _build_histogram(self, row):
+        """Small histogram under "Image settings" of the pixel brightness of the
+        scan shown on the left (it follows the Scan list and updates row by row
+        while a scan runs). Counts are on a log scale so the few bright pixels
+        still show next to the many dark ones. Two bars mark Minimum (blue) and
+        Maximum (orange): drag one and its box follows, and the image takes
+        the new range when you let go, as Normalize does. Typing in a box and
+        pressing Enter (or Normalize) moves the bar. Under Auto the bars sit
+        dashed at the darkest and brightest pixel, and the boxes show those
+        values."""
+        self.hist_fig = None
+        self._hist_drag = None   # "lo" or "hi" while a bar is dragged
+        self._hist_lines = {}
+        self._hist_xlim = None
+        try:
+            from matplotlib.figure import Figure
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+        except Exception:
+            return
+        w, h = int(230 * self.scale), int(110 * self.scale)
+        self.hist_fig = Figure(figsize=(w / (96 * self.scale), h / (96 * self.scale)), dpi=96 * self.scale)
+        self.hist_canvas = FigureCanvasTkAgg(self.hist_fig, master=self.left)
+        wid = self.hist_canvas.get_tk_widget()
+        wid.configure(width=w, height=h, highlightthickness=0)
+        wid.grid(row=row, column=0, columnspan=2, sticky="w", pady=(2, 2))
+        self.hist_canvas.mpl_connect("button_press_event", self._hist_press)
+        self.hist_canvas.mpl_connect("motion_notify_event", self._hist_motion)
+        self.hist_canvas.mpl_connect("button_release_event", self._hist_release)
+
+    def _hist_bars(self, z):
+        """(lo, hi, auto): where the bars go."""
+        if self.norm[0] is not None:
+            return self.norm[0], self.norm[1], False
+        if z.size:
+            return float(z.min()), float(z.max()), True
+        try:
+            return float(self.min_e.get()), float(self.max_e.get()), True
+        except (AttributeError, ValueError):
+            return 0.0, 1.0, True
+
+    @staticmethod
+    def _set_entry(e, value):
+        if e.focus_get() is e:  # don't overwrite what is being typed
+            return
+        e.delete(0, "end")
+        e.insert(0, f"{value:.0f}" if abs(value) >= 100 else f"{value:.3g}")
+
+    def _draw_histogram(self):
+        if self.hist_fig is None or self._hist_drag is not None:
+            return
+        fig = self.hist_fig
+        fig.clear()
+        pt = fig.dpi / 72.0
+        fw, fh = fig.get_figwidth() * fig.dpi, fig.get_figheight() * fig.dpi
+        l, r, b, t = 30 * pt, 6 * pt, 15 * pt, 4 * pt
+        ax = fig.add_axes([l / fw, b / fh, 1 - (l + r) / fw, 1 - (b + t) / fh])
+        self.hist_ax = ax
+        fig.set_facecolor(C.bg)
+        ax.set_facecolor(C.plot_bg)
+        ax.tick_params(labelsize=FONT - 2, length=2, pad=1)
+        scan = self.shown
+        z = np.asarray(scan["data_z"], dtype=float) if scan is not None else np.empty(0)
+        z = z[np.isfinite(z)]
+        lo, hi, auto = self._hist_bars(z)
+        if auto and z.size:
+            self._set_entry(self.min_e, lo)
+            self._set_entry(self.max_e, hi)
+        if z.size:
+            dlo, dhi = float(z.min()), float(z.max())
+            if dhi <= dlo:
+                dhi = dlo + 1.0
+            counts, edges = np.histogram(z, bins=self.HIST_BINS, range=(dlo, dhi))
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            inside = (centers >= lo) & (centers <= hi)
+            wbin = edges[1] - edges[0]
+            ax.bar(centers[inside], counts[inside], width=wbin, color=C.plot_line, alpha=0.75, linewidth=0)
+            ax.bar(centers[~inside], counts[~inside], width=wbin, color=C.faint, alpha=0.6, linewidth=0)
+            ax.set_yscale("log")
+            ax.set_ylim(0.7, max(2.0, counts.max() * 1.6))
+            span = (max(dhi, hi) - min(dlo, lo)) or 1.0
+            self._hist_xlim = (min(dlo, lo) - 0.03 * span, max(dhi, hi) + 0.03 * span)
+        else:
+            span = (hi - lo) or 1.0
+            self._hist_xlim = (lo - 0.1 * span, hi + 0.1 * span)
+            ax.text(0.5, 0.5, "No scan yet", ha="center", va="center", transform=ax.transAxes,
+                    color=C.faint, fontsize=FONT - 1)
+        ax.set_xlim(*self._hist_xlim)
+        ax.set_yticks([])
+        from matplotlib.ticker import NullLocator
+        ax.yaxis.set_minor_locator(NullLocator())
+        ax.set_ylabel("pixels", fontsize=FONT - 2, labelpad=1)
+        from matplotlib.ticker import MaxNLocator, EngFormatter
+        ax.xaxis.set_major_locator(MaxNLocator(4))
+        ax.xaxis.set_major_formatter(EngFormatter(sep=""))
+        style = "--" if auto else "-"
+        self._hist_lines = {
+            "lo": ax.axvline(lo, color=C.accent, linewidth=2, linestyle=style, picker=True),
+            "hi": ax.axvline(hi, color=C.pin, linewidth=2, linestyle=style, picker=True),
+        }
+        self.hist_canvas.draw_idle()
+
+    def _hist_press(self, event):
+        if event.inaxes is None or event.button != 1 or not self._hist_lines:
+            return
+        ax = self.hist_ax
+        to_px = lambda xv: ax.transData.transform((xv, 0))[0]
+        near = sorted((abs(to_px(ln.get_xdata()[0]) - event.x), k) for k, ln in self._hist_lines.items())
+        if near and near[0][0] <= self.GRAB_PX * self.scale:
+            # Both bars at the same spot: grab the one on the side you clicked.
+            if len(near) > 1 and abs(near[0][0] - near[1][0]) < 1:
+                key = "hi" if event.x > to_px(self._hist_lines["lo"].get_xdata()[0]) else "lo"
+            else:
+                key = near[0][1]
+            self._hist_drag = key
+            for ln in self._hist_lines.values():
+                ln.set_linestyle("-")
+            self.hist_canvas.get_tk_widget().configure(cursor="sb_h_double_arrow")
+
+    def _hist_motion(self, event):
+        if self._hist_drag is None:
+            # A double arrow over a bar shows it can be dragged.
+            cursor = ""
+            if event.inaxes is not None and self._hist_lines:
+                to_px = lambda xv: self.hist_ax.transData.transform((xv, 0))[0]
+                if min(abs(to_px(ln.get_xdata()[0]) - event.x) for ln in self._hist_lines.values()) \
+                        <= self.GRAB_PX * self.scale:
+                    cursor = "sb_h_double_arrow"
+            self.hist_canvas.get_tk_widget().configure(cursor=cursor)
+            return
+        if event.x is None:
+            return
+        xv = self.hist_ax.transData.inverted().transform((event.x, event.y))[0]
+        xv = float(np.clip(xv, *self._hist_xlim))
+        lo = self._hist_lines["lo"].get_xdata()[0]
+        hi = self._hist_lines["hi"].get_xdata()[0]
+        if self._hist_drag == "lo":
+            xv = max(0.0, min(xv, hi))
+            entry = self.min_e
+        else:
+            xv = max(xv, lo)
+            entry = self.max_e
+        self._hist_lines[self._hist_drag].set_xdata([xv, xv])
+        entry.delete(0, "end")
+        entry.insert(0, f"{xv:.0f}" if abs(xv) >= 100 else f"{xv:.3g}")
+        self.hist_canvas.draw_idle()
+
+    def _hist_release(self, event):
+        if self._hist_drag is None:
+            return
+        self._hist_drag = None
+        self.hist_canvas.get_tk_widget().configure(cursor="")
+        self.set_norm()  # applies the boxes and redraws the image and the histogram
+
     # -- display -------------------------------------------------------------
     def set_norm(self):
         try:
@@ -949,6 +1248,7 @@ class ImageScanTab(_PlotTab):
         if self.pinned is not None and self.shown is not None and self.shown is not self.pinned:
             self._outline(ax2, self.shown, self.pinned)
         self.canvas.draw_idle()
+        self._draw_histogram()
 
     def _newest(self):
         return self.scans[-1] if self.scans else None
@@ -1255,11 +1555,21 @@ class LineScanTab(_PlotTab):
         if not counters.warn_if_no_counts(self.frame, scan["data_y"], self.engine.counter_cfg,
                                           f"{scan['axis'].upper()} scan"):
             counters.clear_no_counts_warning(scan["data_y"])
+        info = {}
         final, fitted = gaussian_peak(scan["data_x"], scan["data_y"], scan["start_position_axis"],
-                                      scan["min_position"], scan["max_position"])
+                                      scan["min_position"], scan["max_position"], info)
         scan["final_position_axis"] = final
+        # Shaded on the plot only when the fit was limited to one of several peaks.
+        scan["fit_window"] = None if info.get("whole", True) else info["window"]
+        scan["fit_curve"] = info.get("curve")
         self.redraw()
-        how = "fitted peak" if fitted else "start (fit failed)"
+        if info.get("overlapping"):
+            how = "top of the higher of 2 overlapping peaks"
+        elif not info.get("whole", True):
+            how = f"fitted the highest of {info['n_peaks']} peaks" if fitted else \
+                f"top of the highest of {info['n_peaks']} peaks (fit failed)"
+        else:
+            how = "fitted peak" if fitted else "start (fit failed)"
         self.engine.move([(scan["axis"], final)], lambda ok, res: self._end(
             f"{scan['axis'].upper()} moved to {final:.3f} µm ({how})." if ok else f"Move failed: {res}"))
 
@@ -1335,6 +1645,10 @@ class LineScanTab(_PlotTab):
                                       linewidth=2.4 if newest else 1.0, alpha=1.0 if newest else 0.75,
                                       zorder=3 if newest else 2)
                     self._hover_lines.append((ax, line, sc))
+                if newest and sc.get("fit_curve") is not None:  # the fitted curve, thin dashed
+                    ax.plot(*sc["fit_curve"], color=color, linewidth=0.9, linestyle=":", zorder=4)
+                if newest and sc.get("fit_window"):  # the peak the fit was limited to
+                    ax.axvspan(*sc["fit_window"], color=color, alpha=0.12, linewidth=0, zorder=0)
                 if newest and sc["final_position_axis"] is not None:
                     ax.axvline(sc["final_position_axis"], color=color, linewidth=1.2, linestyle="--", zorder=1)
             ax.set_xlim(min(sc["min_position"] for sc in scans), max(sc["max_position"] for sc in scans))
