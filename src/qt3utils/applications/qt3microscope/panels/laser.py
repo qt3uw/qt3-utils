@@ -78,6 +78,10 @@ class LaserPanel:
         self.reconnect_btn = ttk.Button(conn, text="Reconnect", command=self.reconnect)
         self.reconnect_btn.pack(side="right")
         self._auto_shown = False  # section opened by a lost connection
+        # Where the state came from (board record), only seen when unfolded.
+        self.detail_var = tk.StringVar(value="")
+        ttk.Label(body, textvariable=self.detail_var, foreground="gray",
+                  wraplength=260, justify="left").pack(fill="x", pady=(2, 0))
 
         self.msg_var = StatusLine(self.hub, "Laser", self.section)
 
@@ -152,6 +156,14 @@ class LaserPanel:
         self.q_toggle.configure(state=state)
         self.reconnect_btn.configure(state=state)
 
+    def _update_detail(self):
+        self.detail_var.set(self.client.board_state_text())
+
+    def _board_says(self):
+        """True/False from the board's laser record, or None if it has none."""
+        st = self.client.board_state
+        return st["on"] if st and isinstance(st.get("on"), bool) else None
+
     # -- actions -----------------------------------------------------------
     def laser_on(self):
         self._submit("laser_on", self.client.laser_on)
@@ -208,12 +220,22 @@ class LaserPanel:
         restart_note = ("The board server restarted, so the laser pin may "
                         "have reset. Click the orange ? in the header to set it.")
         if name == "ping":
+            self._update_detail()
             if ok and result:
                 self._set_connection(True, f"Connected to {self.client.host}")
+                on = self._board_says()
+                if on is not None and on != self._state:
+                    # Changed by something else (a notebook, a measurement).
+                    save_last_state(on)
+                    self._show_state(on)
+                    logger.info("Laser %s: %s", "ON" if on else "OFF",
+                                self.client.board_state_text())
             elif self.client.server_restarted:
                 self.client.server_restarted = False
                 self._set_connection(False, "Board server restarted, reconnecting")
                 self._show_state(None, restart_note)
+                # Reconnect now: a board that tracks the laser then says where it is.
+                self.section.after(1, lambda: self._submit("connect", self.client.connect, quiet=True))
             else:
                 self._set_connection(False, "Lost connection, retrying")
                 self.msg_var.set("Board stopped answering. Retrying every "
@@ -227,8 +249,13 @@ class LaserPanel:
                 self.msg_var.set(f"{name.replace('_', ' ')} failed: {result}", "warning")
             return
         self._set_connection(True, f"Connected to {self.client.host}")
+        self._update_detail()
         if name == "connect":
-            if self.client.server_restarted:
+            on = self._board_says()
+            if on is not None:
+                save_last_state(on)
+                self._show_state(on, "Connected")
+            elif self.client.server_restarted:
                 self.client.server_restarted = False
                 self._show_state(None, restart_note)
             elif self.client.laser_state is None:

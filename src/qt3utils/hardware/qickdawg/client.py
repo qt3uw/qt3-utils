@@ -90,6 +90,10 @@ class QickDawgClient:
         # (and re-initialized the firmware, which can reset the laser pin).
         self._soc_uri = None
         self.server_restarted = False
+        # What the board server recorded about the laser pin (a dict, see
+        # board/qick_server.py LaserTracker), or None if the server is too
+        # old to track it.
+        self.board_state = None
 
     # -- connection --------------------------------------------------------
 
@@ -135,6 +139,7 @@ class QickDawgClient:
             self._soc_uri = uri
             self.connected = True
             self.last_error = None
+            self._read_board_state(qd.soc)
             logger.info("Connected to QICK-DAWG at %s:%s", self.host, self.port)
 
     def _configure_pyro(self):
@@ -191,6 +196,7 @@ class QickDawgClient:
                 with Pyro4.Proxy(uri) as proxy:
                     proxy._pyroTimeout = self.timeout_s
                     proxy._pyroBind()
+                    self._read_board_state(proxy)
                 if self._soc_uri is not None and str(uri) != self._soc_uri:
                     # Still answering, but it is a new server process.
                     self.server_restarted = True
@@ -202,6 +208,34 @@ class QickDawgClient:
                 self.last_error = e
                 self.connected = False
                 return False
+
+    def _read_board_state(self, soc):
+        """Ask the board where the laser pin is. Quietly does nothing if the
+        board server predates laser tracking."""
+        try:
+            st = soc.laser_state()
+        except AttributeError:
+            self.board_state = None
+            return
+        except Exception as e:
+            logger.debug("laser_state failed: %r", e)
+            return
+        if not isinstance(st, dict):
+            return
+        self.board_state = st
+        on = st.get("on")
+        self.laser_state = on if isinstance(on, bool) else None
+        if self.laser_state is not None:
+            # The board knows the state after a restart, so nothing is lost.
+            self.server_restarted = False
+
+    def board_state_text(self):
+        """One line on where the laser state came from, or "" if unknown."""
+        st = self.board_state
+        if not st or not st.get("since"):
+            return ""
+        word = {True: "ON", False: "OFF"}.get(st.get("on"), "unknown")
+        return f"Board: laser {word} since {st['since']}, {st.get('detail', '')}."
 
     # -- laser -------------------------------------------------------------
 
@@ -215,12 +249,18 @@ class QickDawgClient:
         """Set the laser gate PMOD high. Returns the PL reading qickdawg gives back."""
         reading = self.call(lambda qd: qd.laser_on(self._laser_config(qd)))
         self.laser_state = True
+        with self._lock:
+            if self._qd is not None:
+                self._read_board_state(self._qd.soc)
         return reading
 
     def laser_off(self):
         """Set the laser gate PMOD low. Returns the background reading."""
         reading = self.call(lambda qd: qd.laser_off(self._laser_config(qd)))
         self.laser_state = False
+        with self._lock:
+            if self._qd is not None:
+                self._read_board_state(self._qd.soc)
         return reading
 
 
@@ -233,6 +273,7 @@ def main(argv=None):
     p.add_argument("--name", default="myqick")
     p.add_argument("--pmod", type=int, default=None, help="laser_gate_pmod (default 0)")
     p.add_argument("--laser", choices=["on", "off"], default=None)
+    p.add_argument("--state", action="store_true", help="Also print the board's laser record")
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
 
@@ -263,6 +304,9 @@ def main(argv=None):
         print(f"4. Laser {args.laser} ... ", end="", flush=True)
         reading = client.laser_on() if args.laser == "on" else client.laser_off()
         print(f"done (reading {reading})")
+    if args.state or args.laser:
+        st = client.board_state
+        print("Board laser record: " + (repr(st) if st else "none (board server too old)"))
     client.close()
     return 0
 

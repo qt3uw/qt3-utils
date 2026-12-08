@@ -20,6 +20,14 @@ What it does differently from the notebooks:
   dead client within about two minutes and frees its thread.
 * A watchdog checks the name server and the QICK object every 30 s and exits
   (so systemd restarts everything) if either stops answering.
+* Keeps track of the laser gate pin (added 2026-12-08). The pin can't be read
+  back, but every QICK program reaches the board through load_bin_program, so
+  the server reads the program and works out where it leaves the laser pin.
+  laser_on/laser_off, PL intensity, ODMR or any notebook sequence all count.
+  The result goes to laser_state.json next to this script (it survives
+  restarts) and to the journal, and clients ask for it with soc.laser_state().
+  Loading the firmware at service start sets the pin low, so that is recorded
+  as OFF.
 
 Install on the board (once, over ssh, as the xilinx user):
 
@@ -60,6 +68,8 @@ DEFAULT_PORT = 8888
 DEFAULT_NAME = "myqick"
 DEFAULT_BOARD = "RFSoC4x2"
 DEFAULT_BOOT_SETTLE_S = 120
+DEFAULT_LASER_PIN = 0  # NVConfiguration.laser_gate_pmod on the VQLM
+LASER_STATE_PATH = os.path.join(INSTALL_DIR, "laser_state.json")
 DEFAULT_BITFILE = "/home/xilinx/jupyter_notebooks/qick-dawg/firmware/photon_counting/qick_4x2.bit"
 
 # Kernel TCP keepalive: first probe after 60 s idle, then every 10 s, give up
@@ -133,7 +143,178 @@ def start_name_server(Pyro4, host, port):
     return ns_daemon, thread
 
 
-def start_qick_daemon(Pyro4, host, port, server_name, bitfile):
+# ---------------------------------------------------------------------------
+# Laser pin tracking
+# ---------------------------------------------------------------------------
+
+# tProc v1 machine code (qick 0.2.x, qick/asm_v1.py): one 64-bit word per
+# instruction, opcode in bits 56-63.
+OP_SETI = 0b00010011    # seti ch, p, $r, t: output port ch <- register p/r
+OP_REGWI = 0b00011001   # regwi p, $r, imm: register p/r <- imm
+# Instructions that write a register, with the page in bits 53-55 and the
+# destination register in bits 41-45: pushi, popi, mathi, bitwi, memri, regwi,
+# loopnz, math, read, bitw, memr. Only regwi gives a value we can know.
+OPS_WRITING_REG = {0b00010000, 0b00010001, 0b00010010, 0b00010110, 0b00010111,
+                   OP_REGWI, 0b00110000, 0b01010000, 0b01010011, 0b01010101,
+                   0b01010110}
+UNTOUCHED = "untouched"
+
+
+def final_pin_level(binprog, port, bit):
+    """
+    Where a tProc v1 program leaves one output pin.
+
+    Returns True (high) or False (low) from the program's last write to the
+    pin's port, None if that write uses a register whose value can't be known
+    from the program, or UNTOUCHED if the program never writes the port.
+    """
+    regs = {}
+    result = UNTOUCHED
+    for word in binprog:
+        w = int(word)
+        op = (w >> 56) & 0xFF
+        if op == OP_SETI:
+            if (w >> 50) & 0x7 != port:
+                continue
+            page, reg = (w >> 53) & 0x7, (w >> 36) & 0x1F
+            if (page, reg) in regs:
+                value = regs[(page, reg)]
+            else:
+                value = 0 if reg == 0 else None  # register 0 reads as zero
+            result = None if value is None else bool((value >> bit) & 1)
+        elif op in OPS_WRITING_REG:
+            page, reg = (w >> 53) & 0x7, (w >> 41) & 0x1F
+            regs[(page, reg)] = (w & 0x7FFFFFFF) if op == OP_REGWI else None
+    return result
+
+
+def _now_text(t=None):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
+def _client_text():
+    try:
+        import Pyro4
+        addr = Pyro4.current_context.client_sock_addr
+        return str(addr[0]) if addr else "the board"
+    except Exception:
+        return "unknown client"
+
+
+class LaserTracker:
+    """Remembers where the last program run left the laser gate pin."""
+
+    def __init__(self, path, pin, after_start):
+        self.path = path
+        self.pin = pin
+        self.after_start = after_start  # True/False/None after a firmware load
+        self.port = self.bit = None
+        self.pending = None  # result of the last loaded program
+        self.lock = threading.Lock()
+        self.server_started = time.time()
+        self.state = self._read() or {"on": None, "since": "", "since_epoch": None,
+                                      "source": "none", "detail": "no record yet"}
+
+    def _read(self):
+        try:
+            import json
+            with open(self.path) as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _record(self, on, source, detail):
+        import json
+        old = self.state.get("on")
+        now = time.time()
+        self.state = {"on": on, "since": _now_text(now), "since_epoch": now,
+                      "source": source, "detail": detail}
+        word = {True: "ON", False: "OFF", None: "UNKNOWN"}[on]
+        if on != old or source == "service start":
+            logger.info("Laser pin -> %s (%s)", word, detail)
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.state, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            logger.warning("Could not save laser state to %s: %r", self.path, e)
+
+    def firmware_loaded(self, soc):
+        """Called once QickSoc is up: find the pin and record the reset."""
+        try:
+            _, self.port, self.bit, name = soc['tprocs'][0]['output_pins'][self.pin]
+            logger.info("Tracking laser pin %d (%s, port %d bit %d)",
+                        self.pin, name, self.port, self.bit)
+        except Exception as e:
+            logger.error("Cannot find output pin %d, laser state not tracked: %r", self.pin, e)
+        prev = self.state.get("on")
+        prev_word = {True: "ON", False: "OFF", None: "unknown"}[prev]
+        with self.lock:
+            self._record(self.after_start, "service start",
+                         f"firmware loaded at service start (was {prev_word} before)")
+
+    def loaded(self, binprog):
+        if self.port is None:
+            return
+        try:
+            if isinstance(binprog, dict):  # tProc v2: not decoded
+                level = None
+            else:
+                level = final_pin_level(binprog, self.port, self.bit)
+            n = len(binprog)
+        except Exception as e:
+            logger.warning("Could not read program for laser state: %r", e)
+            level, n = None, 0
+        with self.lock:
+            self.pending = (level, _client_text(), n)
+
+    def started(self):
+        with self.lock:
+            if self.pending is None:
+                return
+            level, client, n = self.pending
+            if level == UNTOUCHED:
+                return
+            detail = f"set by a program from {client}"
+            if level is None:
+                detail += " (pin value not readable from the program)"
+            self._record(level, "program", detail)
+
+    def snapshot(self):
+        with self.lock:
+            d = dict(self.state)
+        d["server_started"] = _now_text(self.server_started)
+        d["server_started_epoch"] = self.server_started
+        return d
+
+
+def tracked_soc_class(QickSoc, tracker):
+    """QickSoc that reports every program it runs to the laser tracker."""
+
+    class TrackedQickSoc(QickSoc):
+        def load_bin_program(self, binprog, *args, **kwargs):
+            tracker.loaded(binprog)
+            return super().load_bin_program(binprog, *args, **kwargs)
+
+        def start_tproc(self, *args, **kwargs):
+            tracker.started()
+            return super().start_tproc(*args, **kwargs)
+
+        def start_readout(self, *args, **kwargs):
+            tracker.started()
+            return super().start_readout(*args, **kwargs)
+
+        def laser_state(self):
+            """Last known laser pin state, as a plain dict (see LaserTracker)."""
+            return tracker.snapshot()
+
+    TrackedQickSoc.__name__ = QickSoc.__name__
+    return TrackedQickSoc
+
+
+def start_qick_daemon(Pyro4, host, port, server_name, bitfile, tracker=None):
     logger.info("Environment: BOARD=%s XILINX_XRT=%s",
                 os.environ.get("BOARD"), os.environ.get("XILINX_XRT"))
     from qick import QickConfig
@@ -150,7 +331,11 @@ def start_qick_daemon(Pyro4, host, port, server_name, bitfile):
     daemon = Pyro4.Daemon(host=host)
 
     logger.info("Loading QICK firmware %s", bitfile)
+    if tracker is not None:
+        QickSoc = tracked_soc_class(QickSoc, tracker)
     soc = QickSoc(bitfile=bitfile, force_init_clks=True)
+    if tracker is not None:
+        tracker.firmware_loaded(soc)
     logger.info("QICK initialized:\n%s", QickConfig(soc.get_cfg()))
 
     # Remove a stale registration from a previous run before re-registering.
@@ -208,8 +393,10 @@ def serve(args):
     Pyro4 = configure_pyro()
     wait_for_address(args.host)
     ns_daemon, ns_thread = start_name_server(Pyro4, args.host, args.port)
+    after_start = {"off": False, "on": True, "unknown": None}[args.laser_after_start]
+    tracker = LaserTracker(LASER_STATE_PATH, args.laser_pin, after_start)
     qick_daemon, qick_thread = start_qick_daemon(
-        Pyro4, args.host, args.port, args.name, args.bitfile)
+        Pyro4, args.host, args.port, args.name, args.bitfile, tracker)
     logger.info("Ready: clients connect with qickdawg.start_client('%s')", args.host)
 
     failures = 0
@@ -234,7 +421,8 @@ def unit_text(args, script_path):
     run_args = " ".join(shlex.quote(a) for a in [
         script_path, "--host", args.host, "--port", str(args.port),
         "--name", args.name, "--bitfile", args.bitfile,
-        "--boot-settle", str(args.boot_settle)])
+        "--boot-settle", str(args.boot_settle),
+        "--laser-pin", str(args.laser_pin), "--laser-after-start", args.laser_after_start])
     # The PYNQ venv and XRT environment are normally set up by login shells;
     # a systemd service has to source them itself.
     shell_cmd = (
@@ -333,6 +521,10 @@ def parse_args(argv=None):
                         "(default %(default)s)")
     p.add_argument("--board", default=DEFAULT_BOARD,
                    help="PYNQ board name for the BOARD variable (default %(default)s)")
+    p.add_argument("--laser-pin", type=int, default=DEFAULT_LASER_PIN,
+                   help="Output pin the laser gate is on, laser_gate_pmod (default %(default)s)")
+    p.add_argument("--laser-after-start", choices=["off", "on", "unknown"], default="off",
+                   help="Laser state to record after the firmware loads (default %(default)s)")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--install", action="store_true",
                    help="Install and start as a systemd service (needs sudo)")

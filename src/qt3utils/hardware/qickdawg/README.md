@@ -89,3 +89,19 @@ first failing step tells you where the problem is:
   `ping 192.168.2.99`, then `sudo journalctl -u qick-server -n 100` on the board.
 * **2 or 3 fails:** the service is up but QICK isn't answering. The journal shows why, and
   the watchdog will restart it within about 2 minutes.
+
+## Laser state (added 2026-12-08)
+
+The laser pin can't be read back, so the board server works it out instead. Every
+QICK program (laser on/off, PL intensity, ODMR, any notebook sequence) is loaded through
+`load_bin_program`. The server reads the program's last write to the laser pin and
+records where it leaves the pin, with the time and the client's address. A service start
+reloads the firmware, which sets the pin low, so that is recorded as OFF. The record is in
+`/home/xilinx/qick_server/laser_state.json` on the board, and each change is logged:
+
+    ssh -t xilinx@192.168.2.99 "sudo journalctl -u qick-server | grep 'Laser pin'"
+
+QT3 Microscope's laser panel shows that state instead of "?" and picks up changes made by
+notebooks within 30 s. The details (since when, set by what) are in the unfolded panel.
+Check from the PC with `python -m qt3utils.hardware.qickdawg.client --state`.
+
