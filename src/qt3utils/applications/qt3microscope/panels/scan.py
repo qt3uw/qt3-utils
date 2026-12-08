@@ -639,18 +639,32 @@ class ImageScanTab(_PlotTab):
         self.start_btn.grid(row=0, column=0, padx=1)
         self.pause_btn.grid(row=0, column=1, padx=1)
         self.cancel_btn.grid(row=0, column=2, padx=1)
-        self._heading(r + 5, "Image settings")
+        # "Image settings" folds open and shut by clicking its heading (closed at launch).
+        self.img_open = tk.BooleanVar(value=False)
+        self.img_head = ttk.Label(self.left, text="▶ Image settings", font=("TkDefaultFont", 11, "bold"),
+                                  cursor="hand2")
+        self.img_head.grid(row=r + 5, column=0, columnspan=2, sticky="w", pady=(10, 2))
+        self.img_head.bind("<Button-1>", lambda e: self._toggle_image_settings())
+        box = ttk.Frame(self.left)
+        self.img_box = box
+        box.columnconfigure(0, weight=1)
         # Histogram of the shown scan's pixels, with the Minimum and Maximum
         # as bars you can drag (see the histogram section below).
-        self._build_histogram(r + 6)
-        self.min_e = self._entry(r + 7, "Minimum (cts/s)", 0)
-        self.max_e = self._entry(r + 8, "Maximum (cts/s)", 5000)
+        self._build_histogram(box, 0)
+        self.min_e = self._box_entry(box, 1, "Minimum (cts/s)", 0)
+        self.max_e = self._box_entry(box, 2, "Maximum (cts/s)", 5000)
         for e in (self.min_e, self.max_e):  # Enter in either box = Normalize
             e.bind("<Return>", lambda ev: self.set_norm())
-        nb = ttk.Frame(self.left)
-        nb.grid(row=r + 9, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        nb = ttk.Frame(box)
+        nb.grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Button(nb, text="Normalize", command=self.set_norm).pack(side="left")
         ttk.Button(nb, text="Auto", command=self.auto_norm).pack(side="left", padx=4)
+        # Off: the pinned image scales itself (its own darkest to brightest
+        # pixel). On: it uses the same Minimum and Maximum as the left image.
+        self.norm_pinned = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text="Same range on pinned image", variable=self.norm_pinned,
+                        command=self.redraw).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self._img_box_row = r + 6
         self.pos_var = tk.StringVar(value="")
         ttk.Label(self.left, textvariable=self.pos_var, justify="left",
                   wraplength=int(230 * scale)).grid(row=r + 10, column=0, columnspan=2, sticky="w", pady=(10, 0))
@@ -1047,11 +1061,37 @@ class ImageScanTab(_PlotTab):
 
         self.engine.submit("scan stop", stop_job, done)
 
+    def _toggle_image_settings(self):
+        is_open = not self.img_open.get()
+        self.img_open.set(is_open)
+        self.img_head.configure(text=("▼ " if is_open else "▶ ") + "Image settings")
+        if is_open:
+            self.img_box.grid(row=self._img_box_row, column=0, columnspan=2, sticky="ew")
+            self._draw_histogram()
+        else:
+            self.img_box.grid_remove()
+
+    @staticmethod
+    def _box_entry(box, row, label, value, width=8):
+        ttk.Label(box, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        e = ttk.Entry(box, width=width)
+        e.insert(0, str(value))
+        e.grid(row=row, column=1, sticky="e", padx=(6, 0), pady=2)
+        return e
+
+    def _norm_for(self, scan):
+        """(lo, hi) for scan, or (None, None) for its own darkest to brightest
+        pixel: the pinned image follows Minimum/Maximum only when "Same range
+        on pinned image" is checked."""
+        if scan is self.pinned and scan is not self.shown and not self.norm_pinned.get():
+            return (None, None)
+        return self.norm
+
     # -- histogram -----------------------------------------------------------
     HIST_BINS = 60
     GRAB_PX = 8  # how close (screen pixels) a click must be to a bar to grab it
 
-    def _build_histogram(self, row):
+    def _build_histogram(self, master, row):
         """Small histogram under "Image settings" of the pixel brightness of the
         scan shown on the left (it follows the Scan list and updates row by row
         while a scan runs). Counts are on a log scale so the few bright pixels
@@ -1077,7 +1117,7 @@ class ImageScanTab(_PlotTab):
         h = int(110 * self.scale)
         # dpi 96: matplotlib already multiplies by the Windows display scaling.
         self.hist_fig = Figure(figsize=(2.4, 1.15), dpi=96)
-        self.hist_canvas = FigureCanvasTkAgg(self.hist_fig, master=self.left)
+        self.hist_canvas = FigureCanvasTkAgg(self.hist_fig, master=master)
         wid = self.hist_canvas.get_tk_widget()
         wid.configure(width=1, height=h, highlightthickness=0)
         wid.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 2))
@@ -1108,7 +1148,7 @@ class ImageScanTab(_PlotTab):
         e.insert(0, f"{value:.0f}" if abs(value) >= 100 else f"{value:.3g}")
 
     def _draw_histogram(self):
-        if self.hist_fig is None or self._hist_drag is not None:
+        if self.hist_fig is None or self._hist_drag is not None or not self.img_open.get():
             return
         fig = self.hist_fig
         fig.clear()
@@ -1297,9 +1337,10 @@ class ImageScanTab(_PlotTab):
             return ax
         img = ax.imshow(scan["data_z"], extent=self._extent(scan), cmap=DEFAULT_COLOR_MAP, origin="lower",
                         aspect="equal", interpolation="none")
-        if self.norm[0] is not None:
+        norm = self._norm_for(scan)
+        if norm[0] is not None:
             from matplotlib.colors import Normalize
-            img.set_norm(Normalize(vmin=self.norm[0], vmax=self.norm[1]))
+            img.set_norm(Normalize(vmin=norm[0], vmax=norm[1]))
         cax = self.fig.add_axes([(x0 + left + side + pad) / w, bottom / h, bar / w, side / h])
         cbar = self.fig.colorbar(img, cax=cax)
         cbar.ax.set_title("cts/s", fontsize=FONT - 1, pad=3)
@@ -1391,9 +1432,10 @@ class ImageScanTab(_PlotTab):
         ax = fig.add_subplot(111)
         img = ax.imshow(scan["data_z"], extent=self._extent(scan), cmap=DEFAULT_COLOR_MAP, origin="lower",
                         aspect="equal", interpolation="none")
-        if self.norm[0] is not None:
+        norm = self._norm_for(scan)
+        if norm[0] is not None:
             from matplotlib.colors import Normalize
-            img.set_norm(Normalize(vmin=self.norm[0], vmax=self.norm[1]))
+            img.set_norm(Normalize(vmin=norm[0], vmax=norm[1]))
         fig.colorbar(img, ax=ax).ax.set_ylabel("Intensity (cts/s)", rotation=270, labelpad=15)
         ax.set_xlabel(f"{scan['axis_1']} position (µm)")
         ax.set_ylabel(f"{scan['axis_2']} position (µm)")
