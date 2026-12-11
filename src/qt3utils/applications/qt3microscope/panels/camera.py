@@ -125,12 +125,26 @@ class CameraStream:
                 if frame is not None:
                     with self._lock:
                         self._latest = frame
-                    now = time.time()
-                    self._fps_times = [t for t in self._fps_times if now - t < 2.0] + [now]
-                    if len(self._fps_times) > 1:
-                        self.fps = (len(self._fps_times) - 1) / (self._fps_times[-1] - self._fps_times[0])
+                    try:
+                        self._count_frame()
+                    except Exception:
+                        # A slip in the frame counter must never stop the live view.
+                        logger.exception("camera fps count failed")
             else:
                 time.sleep(0.03)
+
+    def _count_frame(self):
+        """Frame rate over the last 2 s. time.time() on Windows only ticks every
+        ~16 ms, and the TQLM camera (own process) can hand over the first two
+        frames after Play back to back in the same tick. Then the first and
+        last times were equal: a ZeroDivisionError that stopped this grab thread and froze the
+        live view. perf_counter() has sub-microsecond resolution, and a zero
+        span keeps the last value."""
+        now = time.perf_counter()
+        self._fps_times = [t for t in self._fps_times if now - t < 2.0] + [now]
+        span = self._fps_times[-1] - self._fps_times[0]
+        if len(self._fps_times) > 1 and span > 0:
+            self.fps = (len(self._fps_times) - 1) / span
 
     def _ensure_open(self):
         if self.camera is not None:

@@ -39,6 +39,7 @@ class LogPanel:
         ttk.Button(btns, text="Clear", command=self.clear).pack(side="left")
         ttk.Button(btns, text="Copy all", command=self.copy_all).pack(side="left", padx=4)
         ttk.Button(btns, text="Open log file", command=self.open_file).pack(side="left")
+        ttk.Button(btns, text="Earlier runs", command=self.open_old_logs).pack(side="left", padx=(4, 0))
         self.follow = tk.BooleanVar(value=True)
         ttk.Checkbutton(btns, text="Follow newest", variable=self.follow).pack(side="left", padx=8)
         # Packed after the buttons so a long path is cut off rather than the buttons.
@@ -128,7 +129,14 @@ class LogPanel:
         self.text.clipboard_append(self.text.get("1.0", "end-1c"))
 
     def open_file(self):
-        path = console.CONSOLE_LOG
+        self._open(console.CONSOLE_LOG)
+
+    def open_old_logs(self):
+        """The folder with the console logs of earlier runs (newest 30)."""
+        os.makedirs(console.OLD_LOG_DIR, exist_ok=True)
+        self._open(console.OLD_LOG_DIR)
+
+    def _open(self, path):
         try:
             sys.stdout.flush()
             if sys.platform == "win32":
