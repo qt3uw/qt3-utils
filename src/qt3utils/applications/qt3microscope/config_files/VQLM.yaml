@@ -1,0 +1,195 @@
+# QT3 Microscope setup profile for the VQLM.
+# Lists what the window shows and the hardware settings for each panel.
+QT3MICROSCOPE:
+  setup: VQLM
+  title: "QT3 Microscope — VQLM"
+  geometry: 1440x900
+  drawer_width: 390
+
+  # Status strip along the top, left to right.
+  status:
+    - {key: laser, label: "Laser"}
+    - {key: superk, label: "SuperK"}
+    - {key: power, label: "P obj"}
+    - {key: counts, label: "Scope - SPCM"}
+    - {key: piezo, label: "Piezo"}
+    - {key: flippers, label: "Flippers", problems_only: true}  # shown only on a problem (2026-12-02)
+    - {key: camera, label: "Camera", problems_only: true}
+
+  # Measurement tabs in the middle.
+  # No PLE tab on the VQLM (Kendall, 2026-11-06).
+  measurements: ["Camera", "Image scan", "XYZ Optimization"]
+
+  # When the window opens more than 2 hours after it last closed (or for the
+  # first time): open this tab and put the flip mirrors in this preset
+  # (Kendall, 2026-12-02: Camera tab with the white light in).
+  fresh_start: {tab: "Camera", preset: "WL - Camera"}
+
+  # Strip along the bottom. VQLM micrometers are manual, so no XY box.
+  bottom:
+    scope_label: "Scope — SPCM"
+    xy_micrometers: false
+
+  # Drawer sections, top to bottom. open: starts unfolded.
+  drawer:
+    - {key: laser, label: "Laser", open: false}  # ON/OFF toggle is in the header
+    - {key: flippers, label: "Flip mirrors", open: true}
+    - {key: power, label: "Power at objective", open: true}
+    - {key: superk, label: "SuperK", open: false}  # emission ON/OFF is in the header
+    - {key: stage, label: "Stage (piezos)", open: false}
+    # No Pulse Blaster section on the VQLM (Kendall, 2026-11-06).
+
+  # Hardware settings. A drawer section gets a working panel when its
+  # hardware is listed here.
+  hardware:
+    # SuperK CHROMATUNE section (formerly qt3chromatune; Kendall 2026-12-02). One
+    # link per window, shared with the power panel and its calibration sweep.
+    # The same laser's fiber moves between the VQLM and the TQLM, and it takes
+    # one Ethernet client at a time, so before connecting this PC asks the
+    # other microscope's QT3 Microscope (peer) whether it holds the SuperK, over
+    # TCP port 50557 (needs the inbound firewall rule on each PC; see
+    # superk_peer.py). host_ip: this PC on the laser's network; laser_ip: the
+    # SuperK, as in NKT CONTROL ("SIM" for a simulated one).
+    superk:
+      host_ip: "3.3.44.51"
+      laser_ip: "3.3.44.56"
+      peer: {name: TQLM, ip: "3.3.44.52"}
+    # Snapshots go to the first reachable snapshot_dirs entry (default: the
+    # M drive, M:\qt3microscope_camera or \\host-m.coral.uw.edu\mhome\...),
+    # else Documents\qt3microscope_camera. Add e.g. snapshot_dirs: ['M:\my_folder'].
+    # Camera tab (qt3camera): Thorlabs CS165MU over USB, via the Thorlabs
+    # Scientific Camera SDK that comes with ThorCam (close ThorCam first).
+    # dll_dir: folder with thorlabs_tsi_camera_sdk.dll; empty tries the ThorCam folders.
+    # serial: empty uses the first Thorlabs camera found.
+    # driver: fake shows a test image instead.
+    camera: {driver: thorlabs_tsi, label: "Thorlabs CS165MU", serial: , dll_dir: ,
+             exposure_ms: 10, gain_db: 0, display_fps: 30}
+    # QICK-DAWG board that switches the laser (same values as qt3laser).
+    qickdawg: {host: 192.168.2.99, port: 8888, server_name: myqick, timeout_s: 10, health_check_s: 30}
+    laser: {laser_gate_pmod: 0, adc_channel: 0, edge_counting: true,
+            high_threshold: 8000, low_threshold: 500, relax_delay_tns: 50}
+    # Scope strip: SPCM on a DAQ counter (formerly qdlscope; same values
+    # as its qdlscope_base.yaml). sample_time is the starting time per sample.
+    # warn_zero_counts: a first read of 0 counts at the start of a scan or the
+    # scope shows a "is the SPCM on?" warning.
+    scope: {daq_name: Dev1, signal_terminal: PFI0, signal_counter: ctr2, clock_rate: 100000,
+            clock_terminal: "", read_write_timeout: 10, sample_time: 0.01, warn_zero_counts: true}
+    # Power at objective: one PDA100A2 behind a beam sampler, read in
+    # hardware-timed bursts and converted with qt3power calibrations (files in
+    # ~/.qt3utils/qt3power_calibrations). It sees the 532 nm laser with M5 down
+    # and the SuperK with M5 up (M5 turned around 2026-12-04), so its "Laser"
+    # setting follows M5 and the newest calibration for that laser and gain
+    # loads by itself. The VQLM has
+    # no optics model: a calibration measures the whole path at the objective.
+    # uncalibrated_v_to_mw: the old VQLM qt3power quadratic (mW from volts,
+    # highest power first), used for 532 nm until it has a calibration.
+    power:
+      model: qt3power
+      device: Dev1
+      interval_ms: 300
+      burst_samples: 5000
+      burst_rate_hz: 99991.0
+      auto_start: true
+      optics:
+        slots:
+          Laser: {options: [532nm, SuperK], default: 532nm}
+          # Swappable dichroic (Kendall 2026-12-02). Calibrations are kept per dichroic.
+          # The excitation reflects off it toward the objective. Without a curve file
+          # in qt3power/optics/ an optic counts as 100% (no rescaling between dichroics).
+          Dichroic: {options: [LP03-532RE-25, FF495-Di03, DMLP425], default: LP03-532RE-25}
+        detectors:
+          PDA100A2: {modes: {Dichroic: reflect}}
+      detectors:
+        - name: PDA100A2
+          channel: ai4
+          label: "PDA100A2"
+          laser: {slot: Laser, mirror: M5, up: SuperK, down: 532nm}
+          fixed_wavelength_nm: {532nm: 532}
+          # Calibrate turns this laser off with the Laser (QICK-DAWG) panel for its dark reading.
+          dark_laser: 532nm
+          # The white light (flippers: white_light:) also reaches it: while the
+          # WL mirror is in, the reading shows "WL in" instead of mW.
+          white_light: true
+          uncalibrated_v_to_mw: {532nm: [7.5461e-4, 0.64023, -8.3511e-3]}
+          # While it sees the SuperK, its wavelength and linewidth come from the
+          # SuperK link (the panel's SuperK Connect button).
+          superk: SuperK
+      # The SuperK CHROMATUNE (the same laser as the TQLM's; its fiber output
+      # moves between the microscopes). host_ip: this PC's address (VQLM 3.3.44.51) on the
+      # laser's network (the TQLM's is 3.3.44.52).
+      superk_connection: {host_ip: "3.3.44.51", laser_ip: "3.3.44.56"}
+    # Stage drawer (formerly qdlmove; values from qdlmove_base.yaml).
+    # Each axis builds its positioner from import_path/class_name/configure.
+    # step: starting step size (µm) for arrow-key stepping.
+    stage:
+      title: Piezos
+      precision: 2
+      step: 0.1
+      axes:
+        - label: X
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao0, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: true}
+        - label: Y
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao1, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: true}
+        # Z is not inverted: qdlscan's direction (qdlmove had it inverted).
+        - label: Z
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao2, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: false}
+    # Image scan and line scan tabs (formerly qdlscan). They use the stage
+    # piezos above and the scope's SPCM counter; the scope pauses during a
+    # scan and resumes after. range/range_xy/range_z in µm, time in s/row
+    # (image) or s/line (line scan).
+    scan:
+      inter_scan_settle_time: 0.01
+      # mode: raster or snake; as VQLM qdlscan: every row left to right, then a ramp back. Snake rows shifted edges row to row (Kendall, 2026-11-09).
+      image: {range: 80, pixels: 80, time: 1, mode: raster}
+      line: {range_xy: 3, range_z: 20, pixels: 50, time: 1}
+    # Flip mirrors (same layout as the VQLM qt3mirror_base.yaml).
+    flippers:
+      device: Dev1
+      sync_pulse_low_ms: 15.0
+      sync_pulse_high_ms: 15.0
+      flippers:
+        # tip: what the mirror does, shown in its button's tooltip (Kendall, 2026-12-02).
+        # All VQLM mirrors are in the beam when UP (Kendall turned M5 and M9
+        # around 2026-12-04, M7 2026-12-07, M6 and M8 2026-12-08).
+        - {name: M5, line: port1/line2, tip: "↑ SuperK"}
+        - {name: M6, line: port1/line3, tip: "↑ SPCM"}
+        - {name: M7, line: port1/line4, tip: "↑ Camera, ↓ Spectrometer"}
+        - {name: M8, line: port1/line5, tip: "↑ g(2)"}
+        # White light mirror (Kendall, 2026-12-02): up puts the white light
+        # source in, which blocks both lasers; down takes it out.
+        - {name: M9, line: port1/line6, tip: "↑ WL"}
+      white_light: {mirror: M9, in: up}
+      # Automatic switching (File > Preferences): which mirrors move when the
+      # Camera tab opens ("camera") and when the scan tabs open or a scan or the
+      # scope starts ("counter"). M5 (532 nm / SuperK) is not listed, so the
+      # excitation choice stays. counter = the Confocal presets (M8 down), with
+      # the white light out so the last chosen laser reaches the sample. The
+      # Camera tab leaves the white light as it is.
+      auto:
+        camera: {M6: down, M7: up}
+        counter: {M9: down, M6: up, M8: down}
+      # full_row: true gives a preset a row to itself. "WL - Camera" leaves M5
+      # alone, so the laser choice comes back when the white light goes out.
+      # The laser presets take the white light out.
+      presets:
+        - {label: "WL - Camera", targets: {M9: up, M6: down, M7: up}, full_row: true}
+        - {label: "532nm - Camera", targets: {M9: down, M5: down, M6: down, M7: up}}
+        - {label: "532nm - SPCM - Confocal", targets: {M9: down, M5: down, M6: up, M8: down}}
+        - {label: "532nm - SPCM - g(2)", targets: {M9: down, M5: down, M6: up, M8: up}}
+        - {label: "532nm - Spectrometer", targets: {M9: down, M5: down, M6: down, M7: down}}
+        - {label: "SuperK - Camera", targets: {M9: down, M5: up, M6: down, M7: up}}
+        - {label: "SuperK - SPCM - Confocal", targets: {M9: down, M5: up, M6: up, M8: down}}
+        - {label: "SuperK - SPCM - g(2)", targets: {M9: down, M5: up, M6: up, M8: up}}
+        - {label: "SuperK - Spectrometer", targets: {M9: down, M5: up, M6: down, M7: down}}

@@ -1,0 +1,221 @@
+# QT3 Microscope setup profile for the TQLM.
+# Lists what the window shows and the hardware settings for each panel.
+QT3MICROSCOPE:
+  setup: TQLM
+  title: "QT3 Microscope — TQLM"
+  geometry: 1440x900
+  drawer_width: 390
+
+  # Status strip along the top, left to right.
+  status:
+    - {key: santec, label: "Santec"}
+    - {key: superk, label: "SuperK"}  # back on both setups (Kendall, 2026-12-02)
+    - {key: power, label: "P obj"}
+    - {key: counts, label: "Scope - SNSPD"}
+    - {key: micrometers, label: "Micrometers"}
+    - {key: piezo, label: "Piezo"}
+    - {key: flippers, label: "Flippers", problems_only: true}  # shown only on a problem (2026-12-02)
+    - {key: camera, label: "Camera", problems_only: true}
+
+  # Measurement tabs in the middle.
+  measurements: ["Camera", "Image scan", "XYZ Optimization", "Santec sweep"]
+
+  # The XY micrometers (MCL MicroDrive) stay on screen next to the scope.
+  bottom:
+    scope_label: "Scope — SNSPD"
+    xy_micrometers: true
+
+  # Drawer sections, top to bottom. open: starts unfolded.
+  drawer:
+    - {key: santec, label: "Santec", open: true}
+    - {key: flippers, label: "Flip mirrors", open: true}
+    - {key: power, label: "Power at objective", open: true}
+    - {key: superk, label: "SuperK", open: false}  # emission ON/OFF is in the header
+    - {key: stage, label: "Stage (piezos)", open: false}
+    - {key: pulseblaster, label: "Pulse Blaster", open: false, hidden: true, note: "qt3pb moves here in a later TQLM step."}
+
+  # Hardware settings. A drawer section gets a working panel when its
+  # hardware is listed here.
+  hardware:
+    # SuperK CHROMATUNE section (formerly qt3chromatune; Kendall 2026-12-02). One
+    # link per window, shared with the power panel and its calibration sweep.
+    # The same laser's fiber moves between the VQLM and the TQLM, and it takes
+    # one Ethernet client at a time, so before connecting this PC asks the
+    # other microscope's QT3 Microscope (peer) whether it holds the SuperK, over
+    # TCP port 50557 (needs the inbound firewall rule on each PC; see
+    # superk_peer.py). host_ip: this PC on the laser's network; laser_ip: the
+    # SuperK, as in NKT CONTROL ("SIM" for a simulated one).
+    superk:
+      host_ip: "3.3.44.52"
+      laser_ip: "3.3.44.56"
+      peer: {name: VQLM, ip: "3.3.44.51"}
+    # Santec drawer (formerly qt3santec's Initialization and Manual Control):
+    # the OSU-110 optical switch and the TSL lasers behind it (Kendall,
+    # 2026-11-18). Each unit answers one program at a time, so close the
+    # qt3santec app first. auto_connect: reconnect at launch if it was
+    # connected when the window last closed.
+    # Power at objective (formerly the qt3power app): photodiodes behind the
+    # beam samplers, read in hardware-timed bursts, converted with qt3power's
+    # calibrations and optics model (shared files in ~/.qt3utils). source:
+    # santec takes that detector's wavelength from the Santec drawer. Channels
+    # as qt3power's defaults. hidden: true leaves a detector out.
+    power:
+      model: qt3power
+      device: Dev1
+      interval_ms: 300
+      burst_samples: 5000
+      burst_rate_hz: 99991.0
+      auto_start: true
+      detectors:
+        - {name: PDA50B2, channel: ai2, label: "PDA50B2 (Santec)", source: santec}
+        - {name: PDA100A2, channel: ai0, label: "PDA100A2 (SuperK)", superk: true}
+      # SuperK CHROMATUNE link (the panel's SuperK Connect button): this PC's
+      # address on the laser's network, and the laser's (as in NKT CONTROL).
+      # superk: true above takes that detector's wavelength and linewidth from it.
+      superk_connection: {host_ip: "3.3.44.52", laser_ip: "3.3.44.56"}
+    santec:
+      auto_connect: true
+      switch: {ip: "192.168.0.94", port: 5020}
+      lasers:
+        - {name: TSL-1, ip: "192.168.0.96", switch_port: 1, socket_port: 5000}
+        - {name: TSL-2, ip: "192.168.0.99", switch_port: 2, socket_port: 5000}
+        - {name: TSL-3, ip: "192.168.0.98", switch_port: 3, socket_port: 5000}
+    # Snapshots go to the first reachable snapshot_dirs entry (default: the
+    # M drive, M:\qt3microscope_camera or \\host-m.coral.uw.edu\mhome\...),
+    # else Documents\qt3microscope_camera. Add e.g. snapshot_dirs: ['M:\my_folder'].
+    # Camera tab (qt3camera): NIT WiDy SenS 320V-ST SWIR camera (NSC2001
+    # sensor, SN 240792) over USB3, through NIT's Python SDK in sdk_dir.
+    # Close NITVision first. Optional: nuc_dir (factory SN240792 NUC folder,
+    # or "off"), params (e.g. {"Sensor Response": "Lin", "Analog Gain": "High"}),
+    # see hardware/cameras/nit.py. driver: fake shows a test image.
+    camera:
+      driver: nit
+      # NITLibrary holds Python's lock while the camera opens (3-4 s), which
+      # froze the whole window; in its own process the window stays live.
+      own_process: true
+      label: "NIT SWIR camera"
+      display_fps: 30
+      sdk_dir: 'C:\NITLibrary-Python-3.8.3\bin\PYTHON310'
+    # Scope strip: the Single Quantum SNSPD over the lab LAN (same values as
+    # qt3scope_snspd.yaml). The scans use this counter too.
+    scope:
+      detector: SNSPD
+      sample_time: 0.03
+      counter:
+        import_path: qt3utils.hardware.singlequantum.websq_timed_counter
+        class_name: WebSqTimedCounter
+        configure: {host: "3.3.44.57", counts_port: 12345, control_port: 12000, detector_index: 0,
+                    auto_sync_period: true, auto_enable_detectors: false,
+                    connect_timeout: 10.0, read_timeout: 30.0}
+    # Stage drawer: the piezos in qt3scan's coordinates, -40 to 40 µm with X
+    # and Y inverted (Kendall, 2026-11-07; same values as qt3scan_snspd.yaml).
+    stage:
+      title: Piezos
+      precision: 2
+      step: 0.1
+      # Joystick: µm/s at full tilt and full speed; stick forward is +Y.
+      # z_up: sign of a piezo Z change that raises the objective (twisting
+      # negative lowers it). Lower piezo Z lowers the objective (Kendall, 2026-11-30).
+      joystick: {max_speed_um_s: 10, invert_x: false, invert_y: true, z_up: 1}
+      axes:
+        - label: X
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao0, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: true}
+        - label: Y
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao1, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: true}
+        - label: Z
+          import_path: qt3utils.hardware.nidaq.analogoutputs.nidaqposition
+          class_name: NidaqPositionController
+          configure: {device_name: Dev1, write_channel: ao2, read_channel: , move_settle_time: 0.0,
+                      scale_microns_per_volt: 8, zero_microns_volt_offset: 5,
+                      min_position: -40.0, max_position: 40.0, invert_axis: false}
+    # USB joystick (Logitech Extreme 3D Pro, VID 046D PID C215; Windows lists
+    # it as "Microsoft PC-joystick driver"), shared by the XY micrometers and
+    # the piezos: a "Joystick" toggle in each, one owner at a time. Axes as
+    # python -m qt3utils.hardware.joystick shows them (Kendall, 2026-11-30):
+    # stick x, y (forward reads negative), twist r, +/- lever z (reads
+    # negative toward "+"). Trigger (button 1) = fine (1/10).
+    joystick:
+      x_axis: x
+      y_axis: y
+      twist_axis: r
+      speed_axis: z
+      invert_speed: true
+      deadzone: 0.15
+      fine_button: 1
+      slowest: 0.05
+      poll_ms: 50
+    # Image scan and XYZ Optimization tabs (formerly qdlscan / qt3scan).
+    scan:
+      inter_scan_settle_time: 0.01
+      # mode: raster or snake; as TQLM qt3scan (faster with the SNSPD). Use raster if edges shift row to row, as they did on VQLM.
+      image: {range: 80, pixels: 80, time: 1, mode: snake}
+      line: {range_xy: 3, range_z: 20, pixels: 50, time: 1}
+    # Flip mirrors (same values as the TQLM qt3mirror_base.yaml).
+    flippers:
+      device: Dev1
+      sync_pulse_low_ms: 15.0
+      sync_pulse_high_ms: 15.0
+      flippers:
+        - {name: M5, line: port0/line0}
+        - {name: M6, line: port0/line1}
+        - {name: M7, line: port0/line2}
+        - {name: M8, line: port0/line3}
+      # Automatic switching (File > Preferences): which mirrors move when the
+      # Camera tab opens ("camera") and when the scan tabs open or a scan or the
+      # scope starts ("counter"). M8 (white light / Santec) is not listed, so
+      # the excitation choice stays. Read from the presets; to be confirmed.
+      auto:
+        camera: {M6: up}
+        counter: {M6: down, M7: up}
+      # Presets sorted by excitation, VQLM-style labels (Kendall, 2026-11-30):
+      # the four Laser presets first, then the four WL (white light) ones.
+      # M8 picks the excitation (down = laser, up = WL); M5, M6 and M7 pick
+      # the detector.
+      presets:
+        - {label: "Laser - Camera", targets: {M6: up, M8: down}}
+        - {label: "Laser - SNSPD", targets: {M6: down, M7: up, M8: down}}
+        - {label: "Laser - Photodiode", targets: {M5: up, M6: down, M7: down, M8: down}}
+        - {label: "Laser - Spectrometer", targets: {M5: down, M6: down, M7: down, M8: down}}
+        - {label: "WL - Camera", targets: {M6: up, M8: up}}
+        - {label: "WL - SNSPD", targets: {M6: down, M7: up, M8: up}}
+        - {label: "WL - Photodiode", targets: {M5: up, M6: down, M7: down, M8: up}}
+        - {label: "WL - Spectrometer", targets: {M5: down, M6: down, M7: down, M8: up}}
+    # XY micrometers (MCL MicroDrive, formerly qt3move's microstage), always
+    # on screen beside the scope. Positions in µm from the homed corner.
+    # The stage has no encoders: the last position, whether it was homed and
+    # the Lock state are kept in ~/.qt3utils/qt3microscope_microstage_TQLM.json.
+    microstage:
+      import_path: qt3utils.applications.qt3move.microstage.encoderless_wrapper
+      class_name: EncoderlessMicrostage
+      velocity: 0.5
+      step: 10
+      # Travel limits in µm. Moves outside them are clamped.
+      limits: {x_min: 0.0, x_max: 12000.0, y_min: 0.0, y_max: 12000.0}
+      # Cryostat mode (the "Cryostat" checkbox): the objective dips into the
+      # cryostat lid's recess (a 35.44 mm bore 1.21 mm deep, then a cone down
+      # to 25.26 mm at 4.12 mm), so moves stay inside a circle around the
+      # recess axis that shrinks as the objective goes down. Each Unlock asks
+      # for the Z micrometer reading. Values from Kendall, 2026-11-30.
+      # objective: outline of the Olympus LCPLN50XIR from its tip up
+      # ([height above tip, diameter] in mm, from Olympus' drawing): front
+      # lens Ø17.7, 0.05 mm below the Ø25 face, which bevels out to Ø29.5
+      # over 1.8 mm. See qt3microscope/cryostat.py.
+      # Joystick in the XY box (hardware: joystick: below): speed in µm/s at
+      # full tilt with the +/- lever at "+" (the stage's velocity above caps
+      # it); stick left is ◀ (+X), forward is ▲ (+Y).
+      joystick: {invert_x: true, invert_y: true, max_speed_um_s: 300, min_step_um: 0.5}
+      cryostat:
+        center_um: [3679.7, 9730.5]
+        z_top: 3.2
+        z_down: decreases
+        margin_mm: 0.5
+        bore: {top_diameter: 35.44, bottom_diameter: 25.26, lip: 1.21, depth: 4.12}
+        objective: [[0, 17.7], [0.05, 17.7], [0.05, 25], [1.85, 29.5]]
