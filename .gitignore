@@ -1,8 +1,4 @@
-build/*
-dist/*
+__pycache__/
+*.pyc
 .DS_Store
-*.egg-info
-*__pycache__
-*.ipynb_checkpoints
-.idea*
-.vscode/*
+._*
